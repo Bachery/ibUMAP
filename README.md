@@ -73,6 +73,18 @@ Machine-readable metadata are provided in [`CITATION.cff`](CITATION.cff).
 | Environments | `environments/` | Conda specifications and lock files of the paper environments |
 | Tests | `tests/`, `scripts/common/tests/`, `experiments/*/tests/` | Unit tests and experiment protocol tests |
 
+## Versions
+
+This is version 0.2.0. The paper (arXiv:2610.01445v1) was produced with
+[v0.1.0](https://github.com/Bachery/ibUMAP/tree/v0.1.0). Version 0.2.0 changes
+several defaults so that ibUMAP starts from the same graph and initialization
+as umap-learn 0.5 (on CPU: exact kNN below 4,096 samples, umap-learn's spectral
+scaling and Laplacian precision, and its multi-component layout), and it adds a
+repulsion schedule under which epoch 0 is a no-op, as in umap-learn.
+Embeddings therefore differ from 0.1.0. [`CHANGELOG.md`](CHANGELOG.md) lists
+every change and the settings that come closest to 0.1.0. umap-learn 0.6 is not
+supported yet (`umap-learn<0.6`).
+
 ## Installation
 
 Python 3.11 or newer. For the CPU path:
@@ -82,7 +94,14 @@ python -m pip install -e .
 ```
 
 This builds a small C++20 extension for the CPU P2M kernel, so a C++ compiler
-is needed (on macOS, the Xcode Command Line Tools). Optional extras:
+is needed (on macOS, the Xcode Command Line Tools). If oneTBB headers and
+`libtbb` are found at install time (`tbb-devel` matching the `tbb` runtime that
+Numba uses, in the active environment or under `IBUMAP_TBB_ROOT`), a second,
+optional extension with C++ layout kernels is built; it is off by default
+(`optimizer_kernels="numba"`), and `IBUMAP_REQUIRE_TBB_EXT=1` turns a failed
+build into an error (see
+[`environments/README.md`](environments/README.md#cpu-thread-settings)).
+Optional extras:
 
 | Extra | Adds |
 | --- | --- |
@@ -148,7 +167,15 @@ model = IBUMAP(random_state=42, deterministic=True)
 
 Deterministic mode selects order-stable reductions and deposition kernels; it
 can cost some speed. Setting `random_state` without `deterministic=True`
-triggers a `UserWarning`.
+triggers a `UserWarning`. On CPU, the default FFTW thread count depends on the
+CPUs available to the process and changes results on large grids; fix it to
+make runs independent of affinity and load:
+
+```python
+from ibumap import FFTConfig
+
+model = IBUMAP(random_state=42, deterministic=True, fft=FFTConfig(threads=8))
+```
 
 **Algorithms.** `algorithm="ibumap"` (default) is the method of the paper.
 `algorithm="umap"` reproduces umap-learn's stochastic optimizer on CPU (bit
@@ -177,7 +204,11 @@ random-triplet accuracy, distance Spearman) are in `ibumap.evaluation`.
 
 ## Reproducing the paper
 
-Reproduction has two levels.
+Reproduction has two levels. The paper (arXiv:2610.01445v1) was produced
+with v0.1.0. Level 1 needs no rerun and works with any version. For Level 2,
+check out `v0.1.0` (`git checkout v0.1.0`) and use its environments: this
+version runs the experiments with the 0.2.0 defaults (see [Versions](#versions)),
+so its results differ from the paper.
 
 ### Level 1: figures and tables from the frozen results (CPU, minutes)
 

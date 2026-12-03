@@ -27,6 +27,13 @@ Each environment has three files:
 | `<env>.conda.lock` | Exact conda package set (`conda list --explicit`) **of the environment that produced the paper results** on the experiment machine. Does not contain pip packages or environment variables |
 | `<env>.pip.txt` | Every Python distribution in that same environment as `name==version` (`pip list --format=freeze`), for auditing |
 
+The lock files are still those of the arXiv v1 paper, which was produced with
+ibUMAP v0.1.0; they will be refreshed when the paper results move to v0.2.0.
+Since v0.2.0, `cuda-linux-64.yml` installs conda-forge FFTW and pyFFTW 0.15.0
+and pins oneTBB 2023.1.0 instead of the PyPI pyFFTW 0.15.1 wheel (see
+[CPU thread settings](#cpu-thread-settings)), so a new solve of it no longer
+matches `cuda-linux-64.conda.lock` in these packages.
+
 The Linux lock files were exported from the environments the experiments ran
 in, not from a new solve of the YAML files. A new solve reproduces every
 direct dependency exactly, but conda may pick newer builds of transitive
@@ -39,8 +46,10 @@ by an update of the experiment environment. It only provides the TLS root
 certificates and does not affect any computation. If your setup blocks that
 channel, replace the line with any conda-forge `ca-certificates` build.
 
-All environments install `pyFFTW` 0.15.1 from PyPI. Do not replace it with the
-conda-forge build, which reports `0.0.0` as its package version.
+`ibumap-cuda` installs conda-forge `fftw` 3.3.10 (no MPI, no OpenMP) and
+`pyFFTW` 0.15.0. `ibumap-torchdr` and `ibumap-metal` install `pyFFTW` 0.15.1
+from PyPI. Do not use conda-forge `pyFFTW` 0.15.1: it reports `0.0.0` as its
+package version.
 
 ## CPU only, without conda
 
@@ -128,6 +137,12 @@ python -m pip install --no-build-isolation --no-deps -e .
   CCCL, `nvcc` and conda GCC from the active environment.
 - `setup.py` selects `$CONDA_PREFIX/bin/x86_64-conda-linux-gnu-g++`
   automatically; do not override it with the system `/usr/bin/g++`.
+- Optional: to build the oneTBB layout kernels (`optimizer_kernels="native"`,
+  off by default), first install the headers that match the environment's
+  `tbb` runtime, `conda install tbb-devel=2023.1.0`, and add
+  `IBUMAP_REQUIRE_TBB_EXT=1` to the install command so that a failed build is
+  an error rather than a silent skip. See
+  [CPU thread settings](#cpu-thread-settings).
 
 **`ibumap-metal`**:
 
@@ -137,6 +152,40 @@ python -m pip install --no-deps -e .
 ```
 
 **`ibumap-torchdr`**: do not install `ibumap`.
+
+## CPU thread settings
+
+In every epoch, CPU ibUMAP alternates two thread pools: Numba (TBB layer) for
+the attraction and point kernels, and FFTW for the ibFFT transforms. Idle
+threads of one pool that do not go to sleep at once slow down the other.
+
+- Prefer a pthreads FFTW such as the conda-forge build in `ibumap-cuda`. The
+  PyPI pyFFTW wheel bundles an OpenMP FFTW whose threads busy-wait after each
+  transform. `import ibumap` mitigates this by setting
+  `OMP_WAIT_POLICY=PASSIVE` when the variable is unset and the OpenMP runtime
+  is not loaded yet; if pyFFTW (or a scikit-learn wheel bundling the same
+  `libgomp`) was imported first, CPU FFTW falls back to one thread unless
+  `FFTConfig(threads=...)` is set. `ibumap.get_openmp_wait_status()` reports
+  what happened.
+- Do not set `NUMBA_NUM_THREADS` in the environment. With the default
+  `optimizer_threads="auto"`, ibumap limits the Numba mask only during the CPU
+  ibUMAP layout (on Linux with Numba's TBB layer and a pthreads FFTW: 8 threads
+  below 500,000 points, 16 from 500,000 points, within the physical cores and
+  the process's CPU budget) and restores it afterwards. `auto` only lowers the
+  count, so a process started with `NUMBA_NUM_THREADS=8` never uses the
+  16-thread tier.
+- For bitwise-reproducible runs set `FFTConfig(threads=8)` explicitly: the
+  FFTW thread count changes results on large grids, and its default,
+  `min(8, available CPUs)`, depends on the affinity mask and cgroup quota.
+  `IBUMAP_FFT_THREADS` sets the default when `FFTConfig.threads` is not given.
+- The optional oneTBB layout kernels (`optimizer_kernels="native"` or
+  `"auto"`) give embeddings bitwise identical to the Numba kernels and were
+  about 4% faster on an 8-core host, so they stay off by default.
+  `optimizer_tbb_leave_policy="fast"` makes idle TBB workers leave at once;
+  it helps only when the Numba and FFTW threads together exceed the available
+  CPUs and can slow layouts down otherwise. Both need the `_tbb_layout`
+  extension (see [Install ibUMAP](#install-ibumap)), Numba's TBB threading
+  layer and a single oneTBB runtime in the process.
 
 ## Smoke tests
 
@@ -192,14 +241,15 @@ committing.
 
 ### `pyfftw.__version__` prints `0.0.0`
 
-`pyFFTW` came from conda-forge rather than pip:
+`pyFFTW` 0.15.1 came from conda-forge, whose build has wrong metadata:
 
 ```bash
 conda list pyfftw
 python -c 'from importlib.metadata import version; print(version("pyFFTW"))'
 ```
 
-Reinstall with `python -m pip install pyfftw==0.15.1`.
+In `ibumap-cuda`, install conda-forge `pyfftw=0.15.0` (with
+`fftw=3.3.10=nompi_*`); elsewhere use `python -m pip install pyfftw==0.15.1`.
 
 ### FAISS reports `undefined symbol: __libc_single_threaded`
 

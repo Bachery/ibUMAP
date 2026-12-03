@@ -2,7 +2,7 @@ cff-version: 1.2.0
 message: "If you use ibUMAP, please cite the preprint in preferred-citation."
 type: software
 title: "ibUMAP: Coherent and Scalable Field Evaluation for UMAP Optimization"
-version: 0.1.0
+version: 0.2.0
 license: BSD-3-Clause
 repository-code: "https://github.com/Bachery/ibUMAP"
 url: "https://github.com/Bachery/ibUMAP"

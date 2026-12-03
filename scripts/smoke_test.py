@@ -32,11 +32,11 @@ import numpy as np
 # Reference-environment pins (environments/*.yml). Mismatches are warnings.
 EXPECTED_VERSIONS = {
     "common": {"numpy": "1.26.4", "scipy": "1.16.3", "numba": "0.61.2",
-               "umap-learn": "0.5.12", "pynndescent": "0.5.13", "pyFFTW": "0.15.1"},
+               "umap-learn": "0.5.12", "pynndescent": "0.5.13"},
     "cuda": {"cython": "3.1.8", "rmm": "26.6.0", "cuml": "26.6.0",
-             "cuvs": "26.6.0", "cupy": "13.6.0"},
-    "metal": {"mlx": "0.32.0"},
-    "torchdr": {"torchdr": "0.4", "faiss": "1.8.0"},
+             "cuvs": "26.6.0", "cupy": "13.6.0", "pyFFTW": "0.15.0"},
+    "metal": {"mlx": "0.32.0", "pyFFTW": "0.15.1"},
+    "torchdr": {"torchdr": "0.4", "faiss": "1.8.0", "pyFFTW": "0.15.1"},
 }
 
 _results: list[tuple[str, bool, str]] = []

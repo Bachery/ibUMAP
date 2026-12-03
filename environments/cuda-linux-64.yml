@@ -13,6 +13,9 @@ channels:
 variables:
   LD_LIBRARY_PATH: "$ORIGIN/../lib:$ORIGIN/../targets/x86_64-linux/lib"
 
+# CPU thread counts are not set here: ibumap limits the Numba mask during the
+# CPU ibUMAP layout itself (README.md, "CPU thread settings").
+
 dependencies:
   # Python
   - python=3.11.15
@@ -46,6 +49,7 @@ dependencies:
   - pandas=2.3.3
   - scikit-learn=1.8.0
   - numba=0.61.2
+  - tbb=2023.1.0      # Numba's TBB threading layer; 2023.1 provides the API used by optimizer_tbb_leave_policy="fast"
 
   # UMAP
   - umap-learn=0.5.12
@@ -65,9 +69,20 @@ dependencies:
   - pytest=9.1.1
   - tqdm=4.69.0
 
+  # FFT: conda-forge FFTW without MPI or OpenMP, statically linked into
+  # pyFFTW. The PyPI pyFFTW wheel bundles an OpenMP FFTW whose idle threads
+  # busy-wait after each transform and compete with Numba's TBB pool (README.md,
+  # "CPU thread settings"). conda-forge pyfftw 0.15.1 reports 0.0.0 as its
+  # package version, so stay on 0.15.0.
+  - fftw=3.3.10=nompi_*
+  - pyfftw=0.15.0
+
+  # Optional: oneTBB headers for the CPU layout kernel extension
+  # (optimizer_kernels="native"). Must match the tbb runtime Numba uses
+  # (2023.1.0 here); not needed for the default settings.
+  # - tbb-devel=2023.1.0
+
   # Pip wheels
-  #   pyfftw: conda-forge 0.15.1 has incorrect Python metadata
   #   pyreadr: only needed by scripts/datasets/scdeed/
   - pip:
-      - pyfftw==0.15.1
       - pyreadr==0.5.6
