@@ -1,3 +1,9 @@
+# Must run before anything below imports pyFFTW, scikit-learn or Numba: GNU
+# OpenMP reads OMP_WAIT_POLICY only when its shared library is loaded.
+from ._openmp_wait import get_openmp_wait_status
+
+get_openmp_wait_status()
+
 from .api import IBUMAP
 from .fft_schedule import FFTStage
 from .jit_warmup import get_jit_warmup_status, warmup_jit
@@ -43,6 +49,7 @@ __all__ = [
     "FFTStage",
     "warmup_jit",
     "get_jit_warmup_status",
+    "get_openmp_wait_status",
     "ForceClippingConfig",
     "DegreeDampingConfig",
     "IBUMAPConfig",

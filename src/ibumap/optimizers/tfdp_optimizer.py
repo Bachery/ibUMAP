@@ -225,7 +225,8 @@ def tfdp_optimization(
 		elif tfdp_algo == 'tFDP_ibFFT_CPU':
 			repl_force = ibFFT_repulsive_sampling(
 				embedding, n_itrp_pts, itv_int, mn_itv, gamma, 
-				paraFactor, None, boxes_dim, p2m_mode=p2m_mode
+				paraFactor, None, boxes_dim, p2m_mode=p2m_mode,
+				fft_threads=fft_params.get('fft_threads'),
 			)
 		elif tfdp_algo == 'tFDP_ibFFT_GPU':
 			repl_force = ibFFT_repulsive_sampling_GPU(
@@ -240,6 +241,7 @@ def tfdp_optimization(
 				fft_params['umap_gamma'], fft_params['umap_epsilon'],
 				fft_params['gauss_sigma'],
 				p2m_mode=p2m_mode,
+				fft_threads=fft_params.get('fft_threads'),
 			)
 			repl_force[:, 0] *= neg_effects
 			repl_force[:, 1] *= neg_effects
@@ -262,6 +264,7 @@ def tfdp_optimization(
 				fft_params['umap_gamma'], fft_params['umap_epsilon'],
 				fft_params['gauss_sigma'],
 				p2m_mode=p2m_mode,
+				fft_threads=fft_params.get('fft_threads'),
 			)
 			repl_force *= neg_effect
 		elif tfdp_algo == 'tFDP_ibFFT_GPU_sampling':

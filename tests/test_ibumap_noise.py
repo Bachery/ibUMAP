@@ -23,6 +23,7 @@ umap_layouts_module = types.ModuleType("umap.layouts")
 umap_utils_module = types.ModuleType("umap.utils")
 umap_spectral_module = types.ModuleType("umap.spectral")
 umap_distances_module = types.ModuleType("umap.distances")
+umap_sparse_module = types.ModuleType("umap.sparse")
 pynndescent_module = types.ModuleType("pynndescent")
 pynndescent_distances_module = types.ModuleType("pynndescent.distances")
 pynndescent_sparse_module = types.ModuleType("pynndescent.sparse")
@@ -84,6 +85,8 @@ def _fake_tau_rand_int(rng_state):
 
 umap_umap_module.fuzzy_simplicial_set = _fake_fuzzy_simplicial_set
 umap_umap_module.nearest_neighbors = _fake_nearest_neighbors
+umap_umap_module.DISCONNECTION_DISTANCES = {}
+umap_sparse_module.sparse_named_distances = {}
 umap_layouts_module.clip = numba.njit(_fake_clip, cache=False)
 umap_layouts_module.rdist = numba.njit(_fake_rdist, cache=False)
 umap_utils_module.tau_rand_int = numba.njit(_fake_tau_rand_int, cache=False)
@@ -95,6 +98,7 @@ umap_module.layouts = umap_layouts_module
 umap_module.utils = umap_utils_module
 umap_module.spectral = umap_spectral_module
 umap_module.distances = umap_distances_module
+umap_module.sparse = umap_sparse_module
 pynndescent_module.distances = pynndescent_distances_module
 pynndescent_module.sparse = pynndescent_sparse_module
 
@@ -115,7 +119,63 @@ def _clear_dependent_ibumap_modules():
             sys.modules.pop(name, None)
 
 
+_FAKE_SWAPPED_ATTRS = ("graph", "pipeline", "optimizers", "kernels")
+_MISSING = object()
+# Real modules (and ibumap package attributes) displaced by the fakes. Other
+# test modules hold references to the real umap modules taken at collection;
+# deleting the real modules instead of restoring them makes later imports load
+# fresh copies with new Numba dispatchers, so identity checks elsewhere fail.
+_saved_real_state = None
+
+
+def _is_swapped_module(name):
+    return (
+        name == "umap"
+        or name.startswith("umap.")
+        or name == "pynndescent"
+        or name.startswith("pynndescent.")
+        or any(
+            name == prefix or name.startswith(f"{prefix}.")
+            for prefix in _FAKE_DEPENDENT_IBUMAP_PREFIXES
+        )
+    )
+
+
+def _save_real_state():
+    global _saved_real_state
+    if _saved_real_state is not None:
+        return
+    ibumap_module = sys.modules.get("ibumap")
+    _saved_real_state = (
+        {name: module for name, module in sys.modules.items() if _is_swapped_module(name)},
+        {
+            attr: getattr(ibumap_module, attr, _MISSING)
+            for attr in _FAKE_SWAPPED_ATTRS
+        }
+        if ibumap_module is not None
+        else {},
+    )
+
+
+def _restore_real_state():
+    global _saved_real_state
+    if _saved_real_state is None:
+        return
+    modules, attrs = _saved_real_state
+    _saved_real_state = None
+    sys.modules.update(modules)
+    ibumap_module = sys.modules.get("ibumap")
+    if ibumap_module is not None:
+        for attr, value in attrs.items():
+            if value is _MISSING:
+                if hasattr(ibumap_module, attr):
+                    delattr(ibumap_module, attr)
+            else:
+                setattr(ibumap_module, attr, value)
+
+
 def _install_fake_umap_modules():
+    _save_real_state()
     for name in list(sys.modules):
         if name == "umap" or name.startswith("umap."):
             del sys.modules[name]
@@ -128,12 +188,15 @@ def _install_fake_umap_modules():
     sys.modules["umap.utils"] = umap_utils_module
     sys.modules["umap.spectral"] = umap_spectral_module
     sys.modules["umap.distances"] = umap_distances_module
+    sys.modules["umap.sparse"] = umap_sparse_module
     sys.modules["pynndescent"] = pynndescent_module
     sys.modules["pynndescent.distances"] = pynndescent_distances_module
     sys.modules["pynndescent.sparse"] = pynndescent_sparse_module
 
 
 def _clear_fake_umap_modules():
+    if _saved_real_state is None:
+        return  # fakes not installed; leave the real modules alone
     for name in list(sys.modules):
         if name == "umap" or name.startswith("umap."):
             del sys.modules[name]
@@ -145,6 +208,7 @@ def _clear_fake_umap_modules():
         for attr in ("graph", "pipeline", "optimizers", "kernels"):
             if hasattr(ibumap_module, attr):
                 delattr(ibumap_module, attr)
+    _restore_real_state()
 
 
 from ibumap import IBUMAP

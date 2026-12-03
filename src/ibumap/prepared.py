@@ -20,6 +20,7 @@ from .graph import (
     build_cpu_graph,
     build_cpu_graph_from_knn,
     resolve_cpu_graph_thread_policy,
+    resolve_cpu_knn_method,
 )
 from .init import initialize_embedding_cpu, initialize_embedding_gpu
 from .parameter_usage import _json_safe
@@ -113,12 +114,19 @@ def _build_cpu_graph(
         input_distance_func=model.input_distance_func,
         sparse_data=issparse(X),
         preserve_edge_order=_uses_ordered_cpu_umap(model),
+        force_approximation_algorithm=model.force_approximation_algorithm,
+    )
+    knn_method = resolve_cpu_knn_method(
+        X.shape[0], model.force_approximation_algorithm
     )
     return (
         np.asarray(indices, dtype=np.int64, order="C"),
         np.asarray(distances, dtype=np.float32, order="C"),
         graph if _uses_ordered_cpu_umap(model) else graph.tocsr(),
-        "umap_learn.nearest_neighbors",
+        # The NN-Descent label predates the exact branch; keep it for records.
+        "umap_learn.nearest_neighbors"
+        if knn_method == "nn_descent"
+        else "umap_learn.exact_pairwise",
         graph_thread_policy,
     )
 
@@ -268,6 +276,7 @@ def _initialize_cpu(
         spectral_max_span=init_cfg.spectral_max_span,
         spectral_jitter_relative=init_cfg.spectral_jitter_relative,
         spectral_jitter_max=init_cfg.spectral_jitter_max,
+        spectral_laplacian_precision=init_cfg.spectral_laplacian_precision,
         report_duplicate_ratio=init_cfg.report_duplicate_ratio,
         init_timing=init_timing,
         init_diagnostics=init_diagnostics,
@@ -313,6 +322,7 @@ def _initialize_cuda(
         spectral_max_span=init_cfg.spectral_max_span,
         spectral_jitter_relative=init_cfg.spectral_jitter_relative,
         spectral_jitter_max=init_cfg.spectral_jitter_max,
+        spectral_laplacian_precision=init_cfg.spectral_laplacian_precision,
         report_duplicate_ratio=init_cfg.report_duplicate_ratio,
         init_timing=init_timing,
         init_diagnostics=init_diagnostics,

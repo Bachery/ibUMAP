@@ -9,12 +9,23 @@ import warnings
 
 import numpy as np
 
+from ._repulsion_schedule import (
+    validate_repulsion_schedule,
+    validate_repulsion_schedule_modes,
+)
+from ._spectral_scale_policy import (
+    canonical_spectral_scale_policy,
+    validate_spectral_laplacian_precision,
+    validate_spectral_scale_policy,
+    warn_deprecated_spectral_scale_policy,
+)
 from .fft_schedule import FFTStage, normalize_fft_schedule
 
 Algorithm = Literal["umap", "ibumap", "hybrid", "tfdp"]
 Device = Literal["cpu", "cuda", "metal"]
 AttractionMode = Literal["sampling", "true_loss"]
 RepulsionMode = Literal["sampling", "true_loss"]
+RepulsionSchedule = Literal["auto", "constant", "skip0", "event", "ramp_global"]
 UMAPSGDUpdateMode = Literal["asynchronous", "synchronous"]
 RNGLifecycle = Literal["independent", "shared_rng"]
 GraphBackend = Literal["auto", "cpu", "cuml"]
@@ -32,13 +43,23 @@ NoiseMode = Literal["none", "force", "embedding"]
 NoiseDecay = Literal["constant", "linear", "exponential"]
 HybridMode = Literal["none", "early_noisy_late_deterministic"]
 NumericDType = Literal["float32", "float64"]
+OptimizerThreads = int | Literal["auto"] | None
+OptimizerKernels = Literal["numba", "native", "auto"]
+TBBLeavePolicy = Literal["default", "fast", "auto"]
 SpectralScalePolicy = Literal[
     "auto",
-    "fft_compact",
+    "umap",
+    "umap_centered",
     "raw",
+    "v010_compact",
+    "v010_box10",
+    "v010_box10_unoriented",
+    # Deprecated v0.1.0 names, kept as aliases of the v010_* policies.
+    "fft_compact",
     "legacy_box10",
     "legacy_box10_unoriented",
 ]
+SpectralLaplacianPrecision = Literal["auto", "umap", "float64"]
 
 
 class _UnsetType:
@@ -74,6 +95,18 @@ def _normalize_init(init: Any) -> Any:
     return np.array(init_array, order="C", copy=True)
 
 
+def _optional_thread_count(value: Optional[int], name: str) -> Optional[int]:
+    if value is None:
+        return None
+    if (
+        isinstance(value, (bool, np.bool_))
+        or not isinstance(value, (int, np.integer))
+        or value < 1
+    ):
+        raise ValueError(f"{name} must be a positive integer or None")
+    return int(value)
+
+
 @dataclass(slots=True)
 class FFTConfig:
     n_interpolation_points: int = 1
@@ -87,8 +120,10 @@ class FFTConfig:
     kernel_cache_limit_bytes: Optional[int] = None
     kernel_cache_max_entries: Optional[int] = None
     interpolation_schedule: Optional[Sequence[FFTStage]] = None
+    threads: Optional[int] = None
 
     def __post_init__(self) -> None:
+        self.threads = _optional_thread_count(self.threads, "FFTConfig.threads")
         if (
             isinstance(self.n_interpolation_points, bool)
             or not isinstance(self.n_interpolation_points, (int, np.integer))
@@ -178,8 +213,24 @@ class RuntimeConfig:
     workspace_policy: WorkspacePolicy = "performance"
     workspace_limit_bytes: Optional[int] = None
     verbose: bool = False
+    optimizer_threads: OptimizerThreads = "auto"
+    optimizer_kernels: OptimizerKernels = "numba"
+    optimizer_tbb_leave_policy: TBBLeavePolicy = "default"
 
     def __post_init__(self) -> None:
+        if self.optimizer_kernels not in ("numba", "native", "auto"):
+            raise ValueError("optimizer_kernels must be one of: numba, native, auto")
+        if self.optimizer_tbb_leave_policy not in ("default", "fast", "auto"):
+            raise ValueError(
+                "optimizer_tbb_leave_policy must be one of: default, fast, auto"
+            )
+        if isinstance(self.optimizer_threads, str):
+            if self.optimizer_threads != "auto":
+                raise ValueError("optimizer_threads must be 'auto', a positive integer, or None")
+        else:
+            self.optimizer_threads = _optional_thread_count(
+                self.optimizer_threads, "optimizer_threads"
+            )
         if self.algorithm not in ("umap", "ibumap", "hybrid", "tfdp"):
             raise ValueError("algorithm must be one of: umap, ibumap, hybrid, tfdp")
         if self.device == "gpu":
@@ -232,6 +283,7 @@ class GraphConfig:
     low_memory: bool = True
     set_op_mix_ratio: float = 1.0
     local_connectivity: float = 1.0
+    force_approximation_algorithm: bool = False
 
     def __post_init__(self) -> None:
         if isinstance(self.n_neighbors, bool) or int(self.n_neighbors) < 2:
@@ -244,6 +296,7 @@ class GraphConfig:
         self.low_memory = bool(self.low_memory)
         self.set_op_mix_ratio = float(self.set_op_mix_ratio)
         self.local_connectivity = float(self.local_connectivity)
+        self.force_approximation_algorithm = bool(self.force_approximation_algorithm)
         if not 0.0 <= self.set_op_mix_ratio <= 1.0:
             raise ValueError("set_op_mix_ratio must be in [0, 1]")
         if self.local_connectivity < 0:
@@ -327,6 +380,7 @@ class InitializationConfig:
     spectral_jitter_relative: float = 1e-4
     spectral_jitter_max: float = 1e-4
     report_duplicate_ratio: bool = False
+    spectral_laplacian_precision: SpectralLaplacianPrecision = "auto"
 
     def __post_init__(self) -> None:
         self.init = _normalize_init(self.init)
@@ -358,18 +412,16 @@ class InitializationConfig:
             if not isinstance(self.spectral_auto_defaults, (bool, np.bool_)):
                 raise ValueError("spectral_auto_defaults must be a bool or None")
             self.spectral_auto_defaults = bool(self.spectral_auto_defaults)
-        self.spectral_scale_policy = str(self.spectral_scale_policy)
-        if self.spectral_scale_policy not in (
-            "auto",
-            "fft_compact",
-            "raw",
-            "legacy_box10",
-            "legacy_box10_unoriented",
-        ):
-            raise ValueError(
-                "spectral_scale_policy must be one of: auto, fft_compact, "
-                "raw, legacy_box10, legacy_box10_unoriented"
-            )
+        # The requested name is kept as given (so that configurations and
+        # estimator parameters round-trip); resolve_spectral_scale_policy maps
+        # "auto" and the deprecated aliases to canonical names.
+        self.spectral_scale_policy = validate_spectral_scale_policy(
+            self.spectral_scale_policy
+        )
+        warn_deprecated_spectral_scale_policy(
+            self.spectral_scale_policy,
+            stacklevel=4,
+        )
         self.spectral_max_span = float(self.spectral_max_span)
         if (
             not np.isfinite(self.spectral_max_span)
@@ -395,15 +447,27 @@ class InitializationConfig:
         if not isinstance(self.report_duplicate_ratio, (bool, np.bool_)):
             raise ValueError("report_duplicate_ratio must be a bool")
         self.report_duplicate_ratio = bool(self.report_duplicate_ratio)
+        # "auto" is resolved by the initializer: umap-learn's precision, or
+        # float64 for the v010_* scale policies (CPU only; CUDA uses float32).
+        self.spectral_laplacian_precision = validate_spectral_laplacian_precision(
+            self.spectral_laplacian_precision
+        )
 
     def resolve_spectral_scale_policy(self, algorithm: str) -> str:
-        """Resolve the algorithm-aware default without changing explicit choices."""
+        """Return the canonical policy name used by the initializers.
 
-        if self.spectral_scale_policy != "auto":
-            return self.spectral_scale_policy
-        if algorithm in ("ibumap", "hybrid"):
-            return "fft_compact"
-        return "legacy_box10"
+        "auto" resolves to "umap" for every algorithm (until v0.1.0 it resolved
+        to "fft_compact" for ibumap/hybrid and to "legacy_box10"
+        otherwise; use "v010_compact"/"v010_box10" to reproduce that).
+        Deprecated aliases map to their v010_* names; the warning was already
+        issued when the configuration was created.
+        """
+
+        del algorithm  # The default no longer depends on the algorithm.
+        return canonical_spectral_scale_policy(
+            self.spectral_scale_policy,
+            warn=False,
+        )
 
 
 @dataclass(slots=True)
@@ -816,17 +880,30 @@ class IBUMAPExperimentalConfig:
 
 @dataclass(slots=True)
 class IBUMAPConfig:
+    """ibUMAP force formulation.
+
+    ``repulsion_schedule`` selects how the per-point weight of the dense
+    repulsive field changes over epochs; see ``ibumap._repulsion_schedule``.
+    ``auto`` (default) resolves to ``event`` where supported; ``constant`` is
+    the v0.1.0 behavior.
+    """
+
     attraction_mode: AttractionMode = "sampling"
     repulsion_mode: RepulsionMode = "true_loss"
     experimental: IBUMAPExperimentalConfig = field(
         default_factory=IBUMAPExperimentalConfig
     )
+    repulsion_schedule: RepulsionSchedule = "auto"
 
     def __post_init__(self) -> None:
         if self.attraction_mode not in ("sampling", "true_loss"):
             raise ValueError("attraction_mode must be one of: sampling, true_loss")
         if self.repulsion_mode not in ("sampling", "true_loss"):
             raise ValueError("repulsion_mode must be one of: sampling, true_loss")
+        validate_repulsion_schedule(self.repulsion_schedule)
+        validate_repulsion_schedule_modes(
+            self.repulsion_schedule, self.attraction_mode, self.repulsion_mode
+        )
         self.experimental = deepcopy(self.experimental)
         self.experimental.__post_init__()
 

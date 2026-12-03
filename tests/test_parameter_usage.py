@@ -44,8 +44,21 @@ class ParameterUsageRegistryTest(unittest.TestCase):
             if name != "self"
         }
 
-        self.assertEqual(len(constructor_names), 122)
+        self.assertEqual(len(constructor_names), 128)
         self.assertTrue(constructor_names.issubset(by_name))
+        self.assertEqual(
+            by_name["optimizer_threads"]["canonical_name"], "runtime.optimizer_threads"
+        )
+        self.assertEqual(by_name["fft.threads"]["used_by"], by_name["FFTConfig.threads"]["used_by"])
+        self.assertNotIn("ibumap_cuda", by_name["fft.threads"]["used_by"])
+        self.assertEqual(
+            by_name["repulsion_schedule"]["canonical_name"],
+            "ibumap.repulsion_schedule",
+        )
+        self.assertEqual(
+            by_name["spectral_laplacian_precision"]["canonical_name"],
+            "initialization.spectral_laplacian_precision",
+        )
         self.assertIn("initialization.init", by_name)
         self.assertEqual(by_name["init"]["canonical_name"], "initialization.init")
         self.assertEqual(

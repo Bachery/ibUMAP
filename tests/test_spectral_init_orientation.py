@@ -18,9 +18,9 @@ def test_unoriented_differs_from_default_by_axis_reflection_only():
     for seed in range(4):
         rng = np.random.default_rng(seed)
         x = np.concatenate([rng.normal(0, 1, (120, 5)), rng.normal(4, .5, (30, 5))]).astype(np.float32)
-        oriented, diag_oriented = initialization(x, "legacy_box10")
-        unoriented, diag_unoriented = initialization(x, "legacy_box10_unoriented")
-        assert diag_unoriented["init_spectral_scale_policy"] == "legacy_box10_unoriented"
+        oriented, diag_oriented = initialization(x, "v010_box10")
+        unoriented, diag_unoriented = initialization(x, "v010_box10_unoriented")
+        assert diag_unoriented["init_spectral_scale_policy"] == "v010_box10_unoriented"
         assert diag_unoriented["init_axis_orientation_reflected"] == [False, False]
         for axis, reflected in enumerate(diag_oriented["init_axis_orientation_reflected"]):
             if reflected:
@@ -33,7 +33,7 @@ def test_unoriented_differs_from_default_by_axis_reflection_only():
 
 
 def test_unknown_policy_is_rejected():
-    assert InitializationConfig(spectral_scale_policy="legacy_box10_unoriented").spectral_scale_policy \
-        == "legacy_box10_unoriented"
+    assert InitializationConfig(spectral_scale_policy="v010_box10_unoriented").spectral_scale_policy \
+        == "v010_box10_unoriented"
     with pytest.raises(ValueError, match="spectral_scale_policy"):
         InitializationConfig(spectral_scale_policy="box10")

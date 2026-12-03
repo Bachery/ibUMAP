@@ -79,6 +79,38 @@ def _umap_metric_helpers():
     )
 
 
+def _umap_fit_distance_metric(metric, data):
+    """Metric that ``umap.UMAP.fit`` hands to the spectral layout.
+
+    ``UMAP.fit`` passes ``self._input_distance_func`` (umap-learn's Numba
+    distance function for a named metric), not the metric name. The component
+    centroid distances of the multi-component layout therefore come from
+    scikit-learn's generic callable path, which rounds differently from its
+    built-in ``"euclidean"``. Resolve names the same way so the layout matches.
+    """
+    if not isinstance(metric, str) or metric == "precomputed" or data is None:
+        return metric
+    try:
+        from umap import distances as umap_distances
+        from umap.sparse import sparse_named_distances
+        from pynndescent.distances import named_distances as pynn_named_distances
+        from pynndescent.sparse import (
+            sparse_named_distances as pynn_sparse_named_distances,
+        )
+    except ImportError:
+        return metric
+    sparse_data = scipy.sparse.issparse(data)
+    if metric in umap_distances.named_distances:
+        if sparse_data:
+            return sparse_named_distances.get(metric, metric)
+        return umap_distances.named_distances[metric]
+    if metric in pynn_named_distances:
+        if sparse_data:
+            return pynn_sparse_named_distances.get(metric, metric)
+        return pynn_named_distances[metric]
+    return metric
+
+
 def component_layout_cpu(
     data,
     n_components,
@@ -207,7 +239,7 @@ def multi_component_layout_cpu(
             component_labels,
             dim,
             random_state,
-            metric=metric,
+            metric=_umap_fit_distance_metric(metric, data),
             metric_kwds=metric_kwds,
         )
         _add_timing(timing, "init_component_layout_time", perf_counter() - t0)
@@ -230,8 +262,10 @@ def multi_component_layout_cpu(
         data_range = distances[distances > 0.0].min() / 2.0
         _add_timing(timing, "init_component_range_time", perf_counter() - t0)
 
-        k = dim + 1
-        if component_graph.shape[0] <= k + 1:
+        # umap-learn's rule: random placement only below 2 * dim vertices or at
+        # most dim + 1 vertices; larger components get their own eigsh call.
+        component_size = component_graph.shape[0]
+        if component_size < 2 * dim or component_size <= dim + 1:
             t0 = perf_counter()
             result[mask] = _random_component_layout(
                 random_state,
@@ -344,7 +378,7 @@ def _spectral_layout_cpu(
         if isinstance(random_state, (np.random.Generator, np.random.RandomState))
         else np.random.default_rng(seed=random_state)
     )
-    if component_n <= k + 1:
+    if component_n <= k:
         _set_diagnostic(diagnostics, "spectral_small_component_fallback", True)
         t0 = perf_counter()
         result = gen.uniform(low=-10.0, high=10.0, size=(component_n, dim))
@@ -379,6 +413,8 @@ def _spectral_layout_cpu(
         component_n=component_n,
         k=k,
         user_ncv=ncv,
+        auto_defaults=bool(auto_defaults),
+        allow_ncv_equal_n=True,
     )
     method_value = method or ("eigsh" if laplacian.shape[0] < 2000000 else "lobpcg")
     tol_value = 1e-4 if tol is None else float(tol)
@@ -497,10 +533,27 @@ def spectral_layout_cpu(
     auto_defaults=False,
     timing=None,
     diagnostics=None,
+    laplacian_precision="umap",
 ):
-    """Compute CPU spectral layout without calling umap.spectral.spectral_layout."""
-    graph = scipy.sparse.csr_matrix(graph, dtype=np.float64)
+    """Compute CPU spectral layout without calling umap.spectral.spectral_layout.
+
+    ``laplacian_precision="umap"`` (the default) keeps the graph as given, so
+    the degrees and the normalized adjacency are computed in the graph's dtype
+    exactly as in umap-learn (float32 for UMAP graphs; the solver still runs in
+    float64 because the identity is float64). ``"float64"`` casts the graph to
+    float64 first, as ibumap/ibUMAP v0.1.0 did.
+    """
+    laplacian_precision = str(laplacian_precision)
+    if laplacian_precision == "float64":
+        graph = scipy.sparse.csr_matrix(graph, dtype=np.float64)
+    elif laplacian_precision == "umap":
+        if not scipy.sparse.issparse(graph):
+            graph = scipy.sparse.csr_matrix(graph)
+    else:
+        raise ValueError("laplacian_precision must be 'umap' or 'float64'")
     _set_diagnostic(diagnostics, "spectral_result_device", "cpu")
+    _set_diagnostic(diagnostics, "spectral_laplacian_precision", laplacian_precision)
+    _set_diagnostic(diagnostics, "spectral_graph_dtype", str(graph.dtype))
     return _spectral_layout_cpu(
         data=data,
         graph=graph,

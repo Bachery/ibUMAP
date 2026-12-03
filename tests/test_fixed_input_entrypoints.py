@@ -5,6 +5,7 @@ import sys
 import tempfile
 from unittest.mock import patch
 
+import numba
 import numpy as np
 from scipy import sparse
 from sklearn.neighbors import NearestNeighbors
@@ -886,6 +887,72 @@ class FixedInputEntrypointsTest(unittest.TestCase):
         self.assertIsNone(model._pipeline.state.head)
         self.assertIsNone(model._pipeline.state.tail)
         self.assertIsNotNone(model._pipeline.state.degrees)
+
+    def test_ibumap_prepared_graph_inherits_or_caps_the_numba_mask(self):
+        _, _, _, graph, init_embedding = _fixed_inputs()
+        prepared_graph = preprocess_graph_csr(
+            graph, n_epochs=N_EPOCHS, dtype=np.float32
+        )[0]
+        model = _model("ibumap")
+        model.optimizer_threads = None
+        model.set_fft_config(FFTConfig(threads=1))
+        previous_threads = numba.get_num_threads()
+
+        baseline = model.optimize_from_prepared_graph(prepared_graph, init_embedding)
+        self.assertEqual(model.get_time_costs()["optimizer_numba_threads"], previous_threads)
+        self.assertEqual(model.get_time_costs()["optimizer_fft_threads_source"], "explicit")
+        model.optimizer_threads = previous_threads + 1
+        model.optimize_from_prepared_graph(prepared_graph, init_embedding)
+        self.assertEqual(model.get_time_costs()["optimizer_numba_threads"], previous_threads)
+
+        model.optimizer_threads = 1
+        limited = model.optimize_from_prepared_graph(prepared_graph, init_embedding)
+        self.assertEqual(model.get_time_costs()["optimizer_numba_threads"], 1)
+        self.assertEqual(model.get_time_costs()["optimizer_fft_threads"], 1)
+        self.assertEqual(numba.get_num_threads(), previous_threads)
+        self.assertEqual(baseline.tobytes(), limited.tobytes())
+
+    def test_ibumap_prepared_graph_applies_auto_and_restores_the_numba_mask(self):
+        _, _, _, graph, init_embedding = _fixed_inputs()
+        prepared_graph = preprocess_graph_csr(graph, n_epochs=N_EPOCHS, dtype=np.float32)[0]
+        model = _model("ibumap")
+        self.assertEqual(model.optimizer_threads, "auto")
+        model.set_fft_config(FFTConfig(threads=1))
+        previous_threads = numba.get_num_threads()
+
+        with patch("ibumap.pipeline.cpu_pipeline.resolve_auto_optimizer_threads", return_value=1) as resolve:
+            embedding = model.optimize_from_prepared_graph(prepared_graph, init_embedding)
+
+        resolve.assert_called_once_with(N_SAMPLES, previous_threads)
+        self.assert_embedding_ok(embedding)
+        self.assertEqual(model.get_time_costs()["optimizer_numba_threads"], 1)
+        self.assertEqual(numba.get_num_threads(), previous_threads)
+
+    def test_ibumap_fit_and_update_restore_the_numba_mask(self):
+        X, _, _, _, init_embedding = _fixed_inputs()
+        model = IBUMAP(
+            optimizer_threads=1,
+            fft=FFTConfig(threads=1),
+            n_neighbors=N_NEIGHBORS,
+            n_epochs=N_EPOCHS,
+            init=init_embedding,
+        )
+        previous_threads = numba.get_num_threads()
+        self.assert_embedding_ok(model.fit_transform(X))
+        self.assertEqual(model.get_time_costs()["optimizer_numba_threads"], 1)
+        self.assertEqual(numba.get_num_threads(), previous_threads)
+        self.assert_embedding_ok(model.update_embedding(n_epochs=2))
+        self.assertEqual(model.get_time_costs()["optimizer_numba_threads"], 1)
+        self.assertEqual(numba.get_num_threads(), previous_threads)
+
+        def fail(*args, **kwargs):
+            self.assertEqual(numba.get_num_threads(), 1)
+            raise RuntimeError("deliberate optimizer failure")
+
+        with patch("ibumap.pipeline.cpu_pipeline.umap_true_loss_optimization", side_effect=fail):
+            with self.assertRaisesRegex(RuntimeError, "deliberate optimizer failure"):
+                model.update_embedding(n_epochs=2)
+        self.assertEqual(numba.get_num_threads(), previous_threads)
 
     def test_init_diagnostics_are_returned_as_copy(self):
         X, _, _, graph, init_embedding = _fixed_inputs()

@@ -23,6 +23,26 @@ from ibumap import (
 
 
 class ConfigRefactorTest(unittest.TestCase):
+    def test_cpu_optimizer_thread_options_are_validated_and_preserved(self):
+        self.assertEqual(IBUMAP().optimizer_threads, "auto")
+        self.assertEqual(RuntimeConfig().optimizer_threads, "auto")
+        self.assertIsNone(IBUMAP(optimizer_threads=None).optimizer_threads)
+        self.assertIsNone(IBUMAP(runtime=RuntimeConfig(optimizer_threads=None)).optimizer_threads)
+        self.assertEqual(IBUMAP(optimizer_threads="auto").config.runtime.optimizer_threads, "auto")
+        self.assertEqual(IBUMAP(runtime=RuntimeConfig(optimizer_threads="auto")).optimizer_threads, "auto")
+        model = IBUMAP(runtime=RuntimeConfig(optimizer_threads=2))
+        model.set_fft_config(FFTConfig(threads=np.int64(1)))
+        self.assertEqual(model.optimizer_threads, 2)
+        self.assertEqual(model.config.fft.threads, 1)
+        with self.assertRaisesRegex(ValueError, "Conflicting.*optimizer_threads"):
+            IBUMAP(runtime=RuntimeConfig(optimizer_threads=2), optimizer_threads=1)
+        for invalid in (True, np.bool_(True), 0, -1, 1.5, "all"):
+            with self.subTest(invalid=invalid):
+                with self.assertRaisesRegex(ValueError, "optimizer_threads"):
+                    IBUMAP(optimizer_threads=invalid)
+                with self.assertRaisesRegex(ValueError, r"FFTConfig\.threads"):
+                    FFTConfig(threads=invalid)
+
     def test_canonical_construction_examples(self):
         self.assertEqual(IBUMAP(algorithm="ibumap").config.runtime.algorithm, "ibumap")
         self.assertEqual(
@@ -68,14 +88,11 @@ class ConfigRefactorTest(unittest.TestCase):
             InitializationConfig(report_duplicate_ratio="yes")
         compact_init = IBUMAP().config.initialization
         self.assertEqual(compact_init.spectral_scale_policy, "auto")
-        self.assertEqual(
-            compact_init.resolve_spectral_scale_policy("ibumap"),
-            "fft_compact",
-        )
-        self.assertEqual(
-            compact_init.resolve_spectral_scale_policy("umap"),
-            "legacy_box10",
-        )
+        for algorithm in ("ibumap", "hybrid", "umap", "tfdp"):
+            self.assertEqual(
+                compact_init.resolve_spectral_scale_policy(algorithm),
+                "umap",
+            )
         explicit_raw = IBUMAP(
             spectral_scale_policy="raw",
             spectral_max_span=0.25,

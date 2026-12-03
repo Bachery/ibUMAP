@@ -1,4 +1,5 @@
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 
@@ -114,6 +115,20 @@ class CPUP2MModesTest(unittest.TestCase):
             timing["ibfft_total_time_s"],
             places=9,
         )
+
+    def test_cpu_fft_threads_are_passed_to_all_transforms_and_cache_keys(self):
+        workspace = {}
+        global_default = ibfft.pyfftw.config.NUM_THREADS
+        with (
+            patch.object(ibfft, "pyfftw", wraps=ibfft.pyfftw) as fftw,
+            patch.object(ibfft, "rfft2", wraps=ibfft.rfft2) as kernel_fft,
+        ):
+            for threads in (1, 1, 2):
+                self._run("serial", fft_threads=threads, _workspace=workspace)
+
+        self.assertEqual([call.kwargs["threads"] for call in kernel_fft.call_args_list], [1, 2])
+        self.assertEqual([call.kwargs["threads"] for call in fftw.FFTW.call_args_list], [1, 1, 2, 2])
+        self.assertEqual(ibfft.pyfftw.config.NUM_THREADS, global_default)
 
     @unittest.skipIf(
         ibfft._native_p2m_atomic is None,

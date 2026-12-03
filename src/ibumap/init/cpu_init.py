@@ -15,6 +15,14 @@ from ._postprocess import (
     duplicate_row_stats,
     embedding_geometry,
 )
+from .._spectral_scale_policy import (
+    UMAP_CENTERED_SHIFT,
+    UMAP_NOISE_SCALE,
+    canonical_spectral_scale_policy,
+    resolve_spectral_laplacian_precision,
+    umap_minmax_normalize,
+    umap_noisy_scale,
+)
 
 
 _FINAL_JITTER_SCALE = 1e-4
@@ -91,34 +99,35 @@ def initialize_embedding_cpu(
     spectral_maxiter=None,
     spectral_ncv=None,
     spectral_auto_defaults=None,
-    spectral_scale_policy="legacy_box10",
+    spectral_scale_policy="umap",
     spectral_max_span=0.1,
     spectral_jitter_relative=1e-4,
     spectral_jitter_max=1e-4,
     report_duplicate_ratio=False,
     init_timing=None,
     init_diagnostics=None,
+    spectral_laplacian_precision="auto",
 ):
     dtype = np.dtype(dtype)
-    spectral_scale_policy = str(spectral_scale_policy)
-    if spectral_scale_policy == "auto":
-        # The estimator resolves "auto" with its algorithm context. Preserve
-        # the historical direct-function behavior when that context is absent.
-        spectral_scale_policy = "legacy_box10"
-    if spectral_scale_policy not in (
-        "fft_compact", "raw", "legacy_box10", "legacy_box10_unoriented"
-    ):
-        raise ValueError(
-            "spectral_scale_policy must be one of: fft_compact, raw, "
-            "legacy_box10, legacy_box10_unoriented"
-        )
-    # "legacy_box10_unoriented" is legacy_box10 without the deterministic axis
-    # reflection: the eigensolver's signs are kept. It reproduces spectral
-    # initializations saved by versions that did not orient the axes.
-    requested_scale_policy = spectral_scale_policy
-    orient_axes = spectral_scale_policy != "legacy_box10_unoriented"
-    if not orient_axes:
-        spectral_scale_policy = "legacy_box10"
+    # The policies are described in ibumap._spectral_scale_policy. "auto"
+    # resolves to "umap"; the v0.1.0 names are deprecated aliases of the
+    # v010_* policies.
+    requested_scale_policy = str(spectral_scale_policy)
+    spectral_scale_policy = canonical_spectral_scale_policy(
+        requested_scale_policy,
+        stacklevel=3,
+    )
+    is_umap_scale = spectral_scale_policy in ("umap", "umap_centered")
+    is_box10 = spectral_scale_policy in ("v010_box10", "v010_box10_unoriented")
+    # v010_box10_unoriented keeps the eigensolver's axis signs. It reproduces
+    # spectral initializations saved by versions that did not orient the axes.
+    orient_axes = spectral_scale_policy == "v010_box10"
+    # "auto": umap-learn's precision, except float64 for the v010_* policies
+    # so that they keep reproducing v0.1.0.
+    laplacian_precision = resolve_spectral_laplacian_precision(
+        spectral_laplacian_precision,
+        spectral_scale_policy,
+    )
     is_spectral = isinstance(init, str) and init == "spectral"
     if isinstance(init, str) and init == "random":
         _set_diagnostic(init_diagnostics, "init_method", "random")
@@ -132,8 +141,14 @@ def initialize_embedding_cpu(
         _set_diagnostic(
             init_diagnostics,
             "init_spectral_scale_policy",
-            requested_scale_policy,
+            spectral_scale_policy,
         )
+        if requested_scale_policy != spectral_scale_policy:
+            _set_diagnostic(
+                init_diagnostics,
+                "init_spectral_scale_policy_requested",
+                requested_scale_policy,
+            )
         auto_defaults = spectral_auto_defaults_enabled(
             init=init,
             spectral_auto_defaults=spectral_auto_defaults,
@@ -157,6 +172,7 @@ def initialize_embedding_cpu(
             auto_defaults=auto_defaults,
             timing=init_timing,
             diagnostics=init_diagnostics,
+            laplacian_precision=laplacian_precision,
         )
         t0 = perf_counter()
         _require_finite("spectral initialization before global scaling", initialisation)
@@ -165,7 +181,20 @@ def initialize_embedding_cpu(
             "raw",
             initialisation,
         )
-        if spectral_scale_policy == "legacy_box10":
+        if is_umap_scale:
+            # umap-learn's noisy_scale_coords: the noise precedes the per-axis
+            # normalization below.
+            init_embedding = umap_noisy_scale(
+                np,
+                initialisation,
+                random_state,
+                dtype,
+            )
+            _require_finite(
+                "spectral initialization after global scaling",
+                init_embedding,
+            )
+        elif is_box10:
             scale_denominator = float(np.abs(initialisation).max())
             if not np.isfinite(scale_denominator) or scale_denominator <= 0.0:
                 raise FloatingPointError(
@@ -210,7 +239,18 @@ def initialize_embedding_cpu(
             raise ValueError("Unsupported init format")
 
     _require_finite("embedding before global normalization", init_embedding)
-    if not is_spectral or spectral_scale_policy == "legacy_box10":
+    if is_spectral and is_umap_scale:
+        t0 = perf_counter()
+        init_embedding = umap_minmax_normalize(np, init_embedding, dtype)
+        if spectral_scale_policy == "umap_centered":
+            init_embedding = np.ascontiguousarray(
+                (init_embedding - dtype.type(UMAP_CENTERED_SHIFT)).astype(dtype)
+            )
+        _require_finite("embedding after global normalization", init_embedding)
+        _add_timing(init_timing, "init_normalize_time", perf_counter() - t0)
+        _set_diagnostic(init_diagnostics, "init_final_jitter_scale", UMAP_NOISE_SCALE)
+        _set_diagnostic(init_diagnostics, "init_jitter_stage", "before_normalization")
+    elif not is_spectral or is_box10:
         t0 = perf_counter()
         min_v = np.min(init_embedding, 0)
         max_v = np.max(init_embedding, 0)
@@ -223,7 +263,7 @@ def initialize_embedding_cpu(
         _require_finite("embedding after global normalization", init_embedding)
         _add_timing(init_timing, "init_normalize_time", perf_counter() - t0)
 
-    if is_spectral and spectral_scale_policy == "legacy_box10":
+    if is_spectral and is_box10:
         t0 = perf_counter()
         if orient_axes:
             init_embedding, orientation = canonicalize_spectral_axes(
@@ -258,7 +298,8 @@ def initialize_embedding_cpu(
         _require_finite("embedding after final jitter", init_embedding)
         _add_timing(init_timing, "init_jitter_time", perf_counter() - t0)
         _set_diagnostic(init_diagnostics, "init_final_jitter_scale", _FINAL_JITTER_SCALE)
-    elif is_spectral and spectral_scale_policy == "fft_compact":
+        _set_diagnostic(init_diagnostics, "init_jitter_stage", "after_normalization")
+    elif is_spectral and spectral_scale_policy == "v010_compact":
         t0 = perf_counter()
         init_embedding, compact_diagnostics = compact_spectral_embedding(
             np,
@@ -292,7 +333,7 @@ def initialize_embedding_cpu(
             "init_spectral_compact_time",
             perf_counter() - t0,
         )
-    elif is_spectral:
+    elif is_spectral and spectral_scale_policy == "raw":
         _set_diagnostic(init_diagnostics, "init_final_jitter_scale", 0.0)
 
     if is_spectral:

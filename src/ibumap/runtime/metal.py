@@ -53,6 +53,7 @@ METAL_CAPABILITIES: Mapping[str, Any] = MappingProxyType(
         "p2m_mode": ("auto", "atomic", "segmented"),
         "attraction_mode": ("sampling",),
         "repulsion_mode": ("true_loss",),
+        "repulsion_schedule": ("auto", "constant"),
         "constraints": ("hard",),
         "noise_mode": ("none", "force", "embedding"),
         "force_clipping": True,
@@ -186,6 +187,11 @@ def validate_metal_config(config: Any) -> None:
     if ibumap.repulsion_mode != "true_loss":
         raise MetalCapabilityError(
             "device='metal' initially supports repulsion_mode='true_loss' only"
+        )
+    if ibumap.repulsion_schedule not in ("auto", "constant"):
+        raise MetalCapabilityError(
+            "device='metal' currently supports repulsion_schedule='constant' only "
+            "('auto' resolves to 'constant' on Metal)"
         )
     if fft.n_interpolation_points not in (1, 2, 3):
         raise MetalCapabilityError(

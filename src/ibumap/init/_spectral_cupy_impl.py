@@ -615,6 +615,7 @@ def _spectral_layout_cupy(
 		component_n=component_n,
 		k=k,
 		user_ncv=ncv,
+		auto_defaults=bool(auto_defaults),
 	)
 
 	if not method:

@@ -43,6 +43,7 @@ class RandomStateContractTest(unittest.TestCase):
             verbose=False,
             set_op_mix_ratio=1.0,
             local_connectivity=1.0,
+            force_approximation_algorithm=False,
             input_distance_func=None,
             runtime=SimpleNamespace(
                 deterministic=True,

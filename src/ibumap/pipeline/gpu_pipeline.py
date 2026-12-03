@@ -8,6 +8,7 @@ import numpy as np
 from scipy.sparse import issparse
 from sklearn.utils import check_random_state
 
+from .._repulsion_schedule import resolve_repulsion_schedule
 from ..config import EffectiveConfig
 from ..graph import build_cpu_graph_from_knn, build_gpu_graph_cuml
 from ..init import initialize_embedding_gpu
@@ -169,6 +170,13 @@ class GPUPipeline:
             "attraction_schedule_mode": attraction_schedule.schedule_mode,
             "attraction_calendar_memory_limit_bytes": attraction_schedule.calendar_memory_limit_bytes,
             "attraction_warp_min_degree": attraction_schedule.warp_min_degree,
+            "repulsion_schedule": resolve_repulsion_schedule(
+                self.model.config.ibumap.repulsion_schedule,
+                attraction_mode=self.model.config.ibumap.attraction_mode,
+                repulsion_mode=self.model.config.ibumap.repulsion_mode,
+                algorithm=self.model.config.runtime.algorithm,
+                device="cuda",
+            ),
             "sampling_random_state": self._random_seed("sampling"),
             "noise_random_state": self._random_seed("noise"),
             "deterministic": self.model.runtime.deterministic,
@@ -500,6 +508,7 @@ class GPUPipeline:
                 spectral_max_span=init_cfg.spectral_max_span,
                 spectral_jitter_relative=init_cfg.spectral_jitter_relative,
                 spectral_jitter_max=init_cfg.spectral_jitter_max,
+                spectral_laplacian_precision=init_cfg.spectral_laplacian_precision,
                 report_duplicate_ratio=init_cfg.report_duplicate_ratio,
                 init_timing=init_timing,
                 init_diagnostics=init_diagnostics,

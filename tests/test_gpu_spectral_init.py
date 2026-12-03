@@ -730,6 +730,7 @@ class GPUSpectralInitTest(unittest.TestCase):
                 np.random.RandomState(45),
                 "euclidean",
                 {},
+                spectral_scale_policy="v010_box10",
                 report_duplicate_ratio=True,
                 init_diagnostics=diagnostics,
             )
@@ -759,9 +760,9 @@ class GPUSpectralInitTest(unittest.TestCase):
             "init_solver_setup_time",
             "init_eigensolver_time",
             "init_postprocess_time",
-            # algorithm="ibumap" resolves spectral_scale_policy="auto" to fft_compact
+            # spectral_scale_policy="auto" resolves to "umap"
             "init_spectral_cast_scale_time",
-            "init_spectral_compact_time",
+            "init_normalize_time",
         ):
             self.assertIn(key, costs)
             self.assertGreaterEqual(costs[key], 0.0)
@@ -834,7 +835,11 @@ class GPUSpectralInitTest(unittest.TestCase):
         self.assert_embedding_ok(embedding)
         costs = model.get_time_costs()
         self.assertIn("init_fallback_time", costs)
-        self.assertIn("init_spectral_compact_time", costs)
+        # The default policy ("auto" -> "umap") times its post-processing as
+        # init_spectral_cast_scale_time; init_spectral_compact_time is only
+        # recorded by the v010_compact policy.
+        self.assertIn("init_spectral_cast_scale_time", costs)
+        self.assertNotIn("init_spectral_compact_time", costs)
         diagnostics = model.get_init_diagnostics()
         self.assertTrue(diagnostics["spectral_fallback"])
         self.assertEqual(diagnostics["spectral_exception_type"], "RuntimeError")

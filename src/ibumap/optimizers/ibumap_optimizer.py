@@ -8,13 +8,23 @@
 import csv
 import ctypes
 import numba
+import os
 import platform
 import numpy as np
 from pathlib import Path
 from time import perf_counter, time
 from umap.utils import tau_rand_int
 from umap.layouts import clip, rdist
+from pyfftw import pyfftw as pyfftw_module
+from .._openmp_wait import get_openmp_wait_status
 from ..kernels.cpu.ibfft import ibFFT_repulsive_sampling
+from ..runtime.cpu_fft_threads import resolve_cpu_fft_threads
+from .._repulsion_schedule import (
+	COUNTING_REPULSION_SCHEDULES,
+	resolve_repulsion_schedule,
+	validate_repulsion_schedule,
+	validate_repulsion_schedule_modes,
+)
 from ..fft_schedule import (
 	fft_stage_index_for_epoch,
 	format_resolved_fft_schedule,
@@ -32,6 +42,8 @@ if 'Linux' in platform.platform():
 		UMAP_AttrForce_sampling_cu	= cupy.RawKernel(cuda_raw_text, 'UMAP_AttrForce_sampling_cu')
 		UMAP_AttrForce_warp_per_row_cu = cupy.RawKernel(cuda_raw_text, 'UMAP_AttrForce_warp_per_row_cu')
 		UMAP_AttrForce_sampling_warp_per_row_cu = cupy.RawKernel(cuda_raw_text, 'UMAP_AttrForce_sampling_warp_per_row_cu')
+		UMAP_AttrForce_sampling_counted_cu = cupy.RawKernel(cuda_raw_text, 'UMAP_AttrForce_sampling_counted_cu')
+		UMAP_AttrForce_sampling_warp_per_row_counted_cu = cupy.RawKernel(cuda_raw_text, 'UMAP_AttrForce_sampling_warp_per_row_counted_cu')
 		UMAP_ApplyForce_cu			= cupy.RawKernel(cuda_raw_text, 'UMAP_ApplyForce_cu')
 		UMAP_ReplForcePostprocess_cu	= cupy.RawKernel(cuda_raw_text, 'UMAP_ReplForcePostprocess_cu')
 	except Exception:
@@ -611,6 +623,291 @@ def _build_sampling_attraction_periodic(
 			"build_due_pattern_count": due_pattern_count,
 		},
 	)
+
+
+# --- Repulsion schedules (see ibumap._repulsion_schedule) -----------------
+# The counters use the same comparison as the attraction kernels and run before
+# the calendar advances, so a_i(t) equals the number of attractive events of
+# head i in epoch t.
+
+@numba.njit(parallel=True, cache=True)
+def _count_due_entries_row_scan(edgesrc, epoch_of_next_sample, epoch_itr, counts):
+	for i in numba.prange(counts.shape[0]):
+		total = 0
+		for k in range(edgesrc[i], edgesrc[i + 1]):
+			if epoch_of_next_sample[k] <= epoch_itr:
+				total += 1
+		counts[i] = total
+
+
+@numba.njit(cache=True)
+def _count_due_entries_calendar(
+	calendar_rows, calendar_edge_offsets, row_start, row_end, counts
+):
+	counts[:] = 0
+	for row_pos in range(row_start, row_end):
+		counts[calendar_rows[row_pos]] += (
+			calendar_edge_offsets[row_pos + 1] - calendar_edge_offsets[row_pos]
+		)
+
+
+@numba.njit(cache=True)
+def _count_due_entries_periodic(
+	bucket_edge_offsets, bucket_edge_sources, bucket_due_epochs, epoch_itr, counts
+):
+	counts[:] = 0
+	for bucket in range(bucket_due_epochs.shape[0]):
+		if bucket_due_epochs[bucket, epoch_itr] == 0:
+			continue
+		for pos in range(bucket_edge_offsets[bucket], bucket_edge_offsets[bucket + 1]):
+			counts[bucket_edge_sources[pos]] += 1
+
+
+@numba.njit(parallel=True, cache=True)
+def UMAP_AttrForce_sampling_counted(
+	attr_force,
+	embedding,
+	edgesrc,
+	edgetgt,
+	n_vertices,
+	a,
+	b,
+	alpha,
+	epoch_itr,
+	epochs_per_sample,
+	epoch_of_next_sample,
+	whether_known_points,
+	known_points_positions,
+	known_points_reverse_index,
+	soft_constraint,
+	constraint_weight,
+	counts,
+	weights,
+	unit,
+	write_weights,
+):
+	"""UMAP_AttrForce_sampling that also writes a_i(t) into ``counts``.
+
+	The force arithmetic is the same statement for statement; the only
+	addition is an integer counter per row, so the attraction is bitwise
+	identical to UMAP_AttrForce_sampling and the counts equal those of
+	_count_due_entries_row_scan, without a second pass over the edges. With
+	``write_weights`` it also writes the event weight a_i(t) * unit (exact in
+	float64, rounded once to the dtype of ``weights``). Returns sum_i a_i(t).
+	Everything happens in this one parallel region: an extra numba parallel
+	region per epoch cost about 1.3 ms on the 16-thread benchmark server.
+	"""
+	total = 0
+	for i in numba.prange(n_vertices):
+		i_known = whether_known_points[i]
+		temp0 = 0.0
+		temp1 = 0.0
+		active = 0
+		if soft_constraint and i_known:
+			pidx = known_points_reverse_index[i]
+			known_pos = known_points_positions[pidx]
+			temp0 += constraint_weight * (known_pos[0] - embedding[i][0])
+			temp1 += constraint_weight * (known_pos[1] - embedding[i][1])
+		for k in range(edgesrc[i], edgesrc[i+1]):
+			if epoch_of_next_sample[k] <= epoch_itr:
+				epoch_of_next_sample[k] += epochs_per_sample[k]
+				active += 1
+				j = edgetgt[k]
+				mv0 = embedding[i][0] - embedding[j][0]
+				mv1 = embedding[i][1] - embedding[j][1]
+				dist_squared = mv0 * mv0 + mv1 * mv1
+				if dist_squared > 0.0:
+					distance_power_b = pow(dist_squared, b)
+					grad_coeff = -2.0 * a * b * (distance_power_b / dist_squared)
+					grad_coeff /= a * distance_power_b + 1.0
+				else:
+					grad_coeff = 0.0
+				temp0 += alpha * clip(grad_coeff * mv0)
+				temp1 += alpha * clip(grad_coeff * mv1)
+		attr_force[i][0] = temp0
+		attr_force[i][1] = temp1
+		counts[i] = active
+		if write_weights:
+			weights[i] = active * unit
+		# Reduce from counts[i], not from the loop-carried ``active``: numba
+		# >= 0.68 fails the parfor reduction analysis on the latter with
+		# "AssertionError: unexpected cycle in lookup()".
+		total += counts[i]
+	return total
+
+
+@numba.njit(parallel=True, cache=True)
+def _row_activation_rates(edgesrc, epochs_per_sample, rates):
+	for i in numba.prange(rates.shape[0]):
+		total = 0.0
+		for k in range(edgesrc[i], edgesrc[i + 1]):
+			tau = epochs_per_sample[k]
+			if tau > 0.0:
+				total += 1.0 / tau
+		rates[i] = total
+
+
+_RAMP_WEIGHTS_KERNEL = None
+
+
+def _ramp_weights_cupy():
+	"""out = base * float32(float64(total) / rate_total) in one CUDA launch."""
+	global _RAMP_WEIGHTS_KERNEL
+	if _RAMP_WEIGHTS_KERNEL is None:
+		_RAMP_WEIGHTS_KERNEL = cupy.ElementwiseKernel(
+			"float32 base, raw int64 total, float64 rate_total",
+			"float32 out",
+			"out = base * (float)((double)total[0] / rate_total)",
+			"ibumap_ramp_global_weights",
+		)
+	return _RAMP_WEIGHTS_KERNEL
+
+
+class _RepulsionScheduleState:
+	"""Per-epoch repulsion weights for ``repulsion_schedule``.
+
+	``constant`` returns the v0.1.0 weight array object unchanged, so that path
+	is bitwise identical to v0.1.0. The other schedules write into one reusable
+	buffer of the working dtype.
+	"""
+
+	def __init__(
+		self,
+		schedule,
+		*,
+		is_gpu,
+		base_neg_effects,
+		edgesrc,
+		epochs_per_sample,
+		n_vertices,
+		negative_sample_rate,
+		numeric_dtype,
+	):
+		self.schedule = validate_repulsion_schedule(schedule)
+		self.is_gpu = bool(is_gpu)
+		self.base = base_neg_effects
+		self.needs_counts = self.schedule in COUNTING_REPULSION_SCHEDULES
+		self.counts = None
+		self.buffer = None
+		self.ramp_base = None
+		self.rate_total = None
+		self.event_totals = [] if not self.is_gpu else None
+		self.kernel_total = None
+		self.kernel_wrote_weights = False
+		if self.schedule == "constant":
+			return
+		xp = cupy if self.is_gpu else np
+		dtype = np.dtype(np.float32) if self.is_gpu else np.dtype(numeric_dtype)
+		n = int(n_vertices)
+		self.unit = dtype.type(0.5 * float(negative_sample_rate) / float(n))
+		self.buffer = xp.zeros(n, dtype=dtype)
+		if self.needs_counts:
+			self.counts = xp.zeros(n, dtype=np.int32)
+		if self.schedule == "ramp_global":
+			host_edgesrc = np.ascontiguousarray(_to_numpy_array(edgesrc), dtype=np.int64)
+			host_eps = np.ascontiguousarray(
+				_to_numpy_array(epochs_per_sample), dtype=np.float64
+			)
+			rates = np.zeros(n, dtype=np.float64)
+			_row_activation_rates(host_edgesrc, host_eps, rates)
+			self.rate_total = float(rates.sum())
+			if not self.rate_total > 0.0:
+				raise ValueError(
+					"repulsion_schedule='ramp_global' requires a graph with "
+					"positive sampling rates"
+				)
+			ramp_base = (rates * (0.5 * float(negative_sample_rate) / float(n))).astype(dtype)
+			self.ramp_base = cupy.asarray(ramp_base) if self.is_gpu else ramp_base
+
+	@property
+	def write_weights(self):
+		"""Whether the counted attraction kernel also writes the event weights."""
+		return self.schedule == "event"
+
+	def kernel_done(self, total=None):
+		"""Record that the counted attraction kernel filled counts (and weights)."""
+		self.kernel_total = None if total is None else int(total)
+		self.kernel_wrote_weights = self.write_weights
+
+	def count_row_scan(self, edgesrc, epoch_of_next_sample, epoch_itr):
+		if not self.needs_counts:
+			return
+		if self.is_gpu:
+			from ..kernels.gpu.cupy_sparse import count_due_csr_entries_cupy
+
+			count_due_csr_entries_cupy(
+				edgesrc, epoch_of_next_sample, int(epoch_itr), self.counts
+			)
+		else:
+			_count_due_entries_row_scan(
+				edgesrc, epoch_of_next_sample, epoch_itr, self.counts
+			)
+
+	def count_calendar(self, calendar_rows, calendar_edge_offsets, row_start, row_end):
+		if self.needs_counts:
+			_count_due_entries_calendar(
+				calendar_rows, calendar_edge_offsets, row_start, row_end, self.counts
+			)
+
+	def count_periodic(
+		self, bucket_edge_offsets, bucket_edge_sources, bucket_due_epochs, epoch_itr
+	):
+		if self.needs_counts:
+			_count_due_entries_periodic(
+				bucket_edge_offsets,
+				bucket_edge_sources,
+				bucket_due_epochs,
+				epoch_itr,
+				self.counts,
+			)
+
+	def neg_effects_for_epoch(self, epoch_itr):
+		if self.schedule == "constant":
+			return self.base
+		if self.schedule == "skip0":
+			if int(epoch_itr) == 0:
+				return self.buffer
+			return self.base
+		wrote_weights, kernel_total = self.kernel_wrote_weights, self.kernel_total
+		self.kernel_wrote_weights, self.kernel_total = False, None
+		# No extra numba parallel region here (see UMAP_AttrForce_sampling_counted):
+		# the counted kernels write the event weights and the total; otherwise
+		# (calendar attraction modes) plain NumPy/CuPy element-wise operations.
+		# float32(counts) * float32(unit) is the same correctly rounded value as
+		# the kernels' counts * unit computed in float64.
+		if self.is_gpu:
+			if self.schedule == "event":
+				if not wrote_weights:
+					self.buffer[...] = self.counts
+					self.buffer *= self.unit
+				return self.buffer
+			_ramp_weights_cupy()(
+				self.ramp_base,
+				self.counts.sum(dtype=cupy.int64).reshape(1),
+				float(self.rate_total),
+				self.buffer,
+			)
+			return self.buffer
+		total = int(self.counts.sum()) if kernel_total is None else kernel_total
+		self.event_totals.append(total)
+		if self.schedule == "event":
+			if not wrote_weights:
+				self.buffer[...] = self.counts
+				self.buffer *= self.unit
+			return self.buffer
+		scale = self.buffer.dtype.type(total / self.rate_total)
+		np.multiply(self.ramp_base, scale, out=self.buffer)
+		return self.buffer
+
+	def summary(self):
+		result = {"repulsion_schedule": self.schedule}
+		if self.event_totals is not None and self.event_totals:
+			totals = self.event_totals
+			result["repulsion_schedule_zero_epochs"] = int(
+				sum(1 for value in totals if value == 0)
+			)
+			result["repulsion_schedule_epoch0_active_entries"] = int(totals[0])
+		return result
 
 
 @numba.njit(parallel=True, cache=True)
@@ -2124,6 +2421,17 @@ def umap_true_loss_optimization(
 		raise ValueError(f"Unsupported repulsion_mode: {repulsion_mode}")
 	if degrees is None:
 		raise ValueError("degrees must be provided for ibumap optimization")
+	# Direct callers that do not pass a schedule keep the v0.1.0 behavior; the
+	# public API always passes the resolved value of ibumap.repulsion_schedule.
+	repulsion_schedule = resolve_repulsion_schedule(
+		fft_params.get("repulsion_schedule", "constant"),
+		attraction_mode=attraction_mode,
+		repulsion_mode=repulsion_mode,
+		device=device,
+	)
+	validate_repulsion_schedule_modes(
+		repulsion_schedule, attraction_mode, repulsion_mode
+	)
 
 	memory_recorder = fft_params.get("memory_recorder")
 	if memory_recorder is not None:
@@ -2240,7 +2548,12 @@ def umap_true_loss_optimization(
 				"active-edge attraction schedules do not yet support soft constraints"
 			)
 
+	# Optional oneTBB layout kernels (kernels/cpu/native_layout.py); None keeps Numba.
+	native_layout = None if is_gpu else fft_params.get('cpu_native_layout')
 	if not is_gpu:
+		fft_thread_choice = resolve_cpu_fft_threads(fft_params.get('fft_threads'))
+		fft_threads = fft_thread_choice.threads
+		optimizer_numba_threads = numba.get_num_threads()
 		embedding = np.asarray(embedding, dtype=numeric_dtype, order="C")
 		weights = np.asarray(weights, dtype=numeric_dtype)
 		degrees = np.asarray(degrees, dtype=numeric_dtype)
@@ -2495,6 +2808,17 @@ def umap_true_loss_optimization(
 		)
 	else:
 		attraction_degree_damping_metadata = None
+
+	repulsion_schedule_state = _RepulsionScheduleState(
+		repulsion_schedule,
+		is_gpu=is_gpu,
+		base_neg_effects=neg_effects,
+		edgesrc=edgesrc,
+		epochs_per_sample=epochs_per_sample,
+		n_vertices=n_vertices_int,
+		negative_sample_rate=negative_sample_rate,
+		numeric_dtype=numeric_dtype,
+	)
 
 	if noise_mode != 'none' and float(fft_params.get('noise_scale', 0.0) or 0.0) > 0.0:
 		noise_rng = _make_noise_rng(is_gpu, _resolve_noise_seed(fft_params))
@@ -2771,6 +3095,12 @@ def umap_true_loss_optimization(
 						)
 					row_start = attraction_calendar_epoch_row_offsets[epoch_itr]
 					row_end = attraction_calendar_epoch_row_offsets[epoch_itr + 1]
+					repulsion_schedule_state.count_calendar(
+						attraction_calendar_rows,
+						attraction_calendar_edge_offsets,
+						row_start,
+						row_end,
+					)
 					calendar_kernel_t0 = perf_counter()
 					UMAP_AttrForce_sampling_calendar(
 						attr_force,
@@ -2795,6 +3125,12 @@ def umap_true_loss_optimization(
 					attraction_calendar_execute_zero_time += (
 						perf_counter() - calendar_zero_t0
 					)
+					repulsion_schedule_state.count_periodic(
+						attraction_periodic_bucket_offsets,
+						attraction_periodic_edge_sources,
+						attraction_periodic_due_epochs,
+						epoch_itr,
+					)
 					calendar_kernel_t0 = perf_counter()
 					active_events, active_rows = UMAP_AttrForce_sampling_periodic(
 						attr_force,
@@ -2817,30 +3153,97 @@ def umap_true_loss_optimization(
 					attraction_calendar_execute_active_rows += int(active_rows)
 					attraction_calendar_epochs += 1
 				else:
-					UMAP_AttrForce_sampling(
-						attr_force, embedding, edgesrc, edgetgt, n_vertices,
-						fft_params['umap_a'], fft_params['umap_b'], alpha,
-						epoch_itr, epochs_per_sample, epoch_of_next_sample,
-						whether_known_points, known_points_positions,
-						known_points_reverse_index, soft_constraint, constraint_weight,
+					native_counts = (
+						repulsion_schedule_state.counts
+						if repulsion_schedule_state.needs_counts else None
 					)
+					native_weights = (
+						repulsion_schedule_state.buffer
+						if native_counts is not None and repulsion_schedule_state.write_weights
+						else None
+					)
+					if (
+						native_layout is not None
+						and not soft_constraint
+						and native_layout.can_attract(
+							attr_force, embedding, edgesrc, edgetgt,
+							epochs_per_sample, epoch_of_next_sample,
+							native_counts, native_weights,
+						)
+					):
+						native_total = native_layout.attraction(
+							attr_force, embedding, edgesrc, edgetgt,
+							fft_params['umap_a'], fft_params['umap_b'], alpha,
+							epoch_itr, epochs_per_sample, epoch_of_next_sample,
+							native_counts, native_weights,
+							repulsion_schedule_state.unit if native_counts is not None else 0.0,
+						)
+						if native_counts is not None:
+							repulsion_schedule_state.kernel_done(native_total)
+					elif repulsion_schedule_state.needs_counts:
+						# a_i(t) is written by the attraction kernel itself.
+						repulsion_schedule_state.kernel_done(UMAP_AttrForce_sampling_counted(
+							attr_force, embedding, edgesrc, edgetgt, n_vertices,
+							fft_params['umap_a'], fft_params['umap_b'], alpha,
+							epoch_itr, epochs_per_sample, epoch_of_next_sample,
+							whether_known_points, known_points_positions,
+							known_points_reverse_index, soft_constraint, constraint_weight,
+							repulsion_schedule_state.counts,
+							repulsion_schedule_state.buffer,
+							repulsion_schedule_state.unit,
+							repulsion_schedule_state.write_weights,
+						))
+					else:
+						UMAP_AttrForce_sampling(
+							attr_force, embedding, edgesrc, edgetgt, n_vertices,
+							fft_params['umap_a'], fft_params['umap_b'], alpha,
+							epoch_itr, epochs_per_sample, epoch_of_next_sample,
+							whether_known_points, known_points_positions,
+							known_points_reverse_index, soft_constraint, constraint_weight,
+						)
 					attraction_thread_per_row_epochs += 1
 			else:
+				counting = repulsion_schedule_state.needs_counts
 				if attraction_kernel_mode == "warp_per_row":
-					UMAP_AttrForce_sampling_warp_per_row_cu(
-						attraction_warp_grid_dim, attraction_warp_block_dim, (
+					if counting:
+						# a_i(t) is written by the attraction kernel itself.
+						UMAP_AttrForce_sampling_warp_per_row_counted_cu(
+							attraction_warp_grid_dim, attraction_warp_block_dim, (
+								attr_force, embedding, edgesrc, edgetgt, n_vertices,
+								cupy.float32(fft_params['umap_a']), cupy.float32(fft_params['umap_b']), alpha,
+								cupy.int32(epoch_itr), epochs_per_sample, epoch_of_next_sample,
+								repulsion_schedule_state.counts, repulsion_schedule_state.buffer,
+								cupy.float32(repulsion_schedule_state.unit),
+								cupy.int32(repulsion_schedule_state.write_weights),
+							)
+						)
+						repulsion_schedule_state.kernel_done()
+					else:
+						UMAP_AttrForce_sampling_warp_per_row_cu(
+							attraction_warp_grid_dim, attraction_warp_block_dim, (
+								attr_force, embedding, edgesrc, edgetgt, n_vertices,
+								cupy.float32(fft_params['umap_a']), cupy.float32(fft_params['umap_b']), alpha,
+								epoch_itr, epochs_per_sample, epoch_of_next_sample,
+							)
+						)
+					attraction_warp_per_row_epochs += 1
+				else:
+					if counting:
+						UMAP_AttrForce_sampling_counted_cu(optimizer_grid_dim, optimizer_block_dim, (
+							attr_force, embedding, edgesrc, edgetgt, n_vertices,
+							cupy.float32(fft_params['umap_a']), cupy.float32(fft_params['umap_b']), alpha,
+							cupy.int32(epoch_itr), epochs_per_sample, epoch_of_next_sample,
+							repulsion_schedule_state.counts, repulsion_schedule_state.buffer,
+							cupy.float32(repulsion_schedule_state.unit),
+							cupy.int32(repulsion_schedule_state.write_weights),
+						))
+						repulsion_schedule_state.kernel_done()
+					else:
+						UMAP_AttrForce_sampling_cu(optimizer_grid_dim, optimizer_block_dim, (
 							attr_force, embedding, edgesrc, edgetgt, n_vertices,
 							cupy.float32(fft_params['umap_a']), cupy.float32(fft_params['umap_b']), alpha,
 							epoch_itr, epochs_per_sample, epoch_of_next_sample,
-						)
-					)
-					attraction_warp_per_row_epochs += 1
-				else:
-					UMAP_AttrForce_sampling_cu(optimizer_grid_dim, optimizer_block_dim, (
-						attr_force, embedding, edgesrc, edgetgt, n_vertices,
-						cupy.float32(fft_params['umap_a']), cupy.float32(fft_params['umap_b']), alpha,
-						epoch_itr, epochs_per_sample, epoch_of_next_sample,
-					))
+						))
 					attraction_thread_per_row_epochs += 1
 		else:
 			if not is_gpu:
@@ -2893,6 +3296,11 @@ def umap_true_loss_optimization(
 		# 	print(epoch_itr)
 
 	### Repulsive force
+		epoch_neg_effects = (
+			repulsion_schedule_state.neg_effects_for_epoch(epoch_itr)
+			if repulsion_mode == 'true_loss'
+			else neg_effects
+		)
 		if record_epoch_memory:
 			memory_recorder.record("optimizer_repulsion", "begin", epoch=epoch_itr)
 		if is_gpu:
@@ -2919,7 +3327,7 @@ def umap_true_loss_optimization(
 						'embedding': embedding,
 						'attr_force': attr_force,
 						'alpha': alpha,
-						'neg_effects': neg_effects,
+						'neg_effects': epoch_neg_effects,
 						'clip_norm': repulsion_clip_norm,
 					}
 				# H-2 FIX: pass shared workspace dict for buffer reuse
@@ -2954,6 +3362,8 @@ def umap_true_loss_optimization(
 					timing_diagnostics=ibfft_epoch_timing,
 					return_grid_context=need_grid_context,
 					fused_update=fused_update,
+					fft_threads=fft_threads,
+					native_layout=native_layout,
 				)
 				if fused_m2p_update_this_epoch:
 					repl_force = None
@@ -2966,7 +3376,7 @@ def umap_true_loss_optimization(
 					grid_context = None
 				if not fused_m2p_update_this_epoch:
 					repl_force = tFDP_ReplForce_ibFFT_neg_effect(
-						repl_force, alpha, neg_effects
+						repl_force, alpha, epoch_neg_effects
 					)
 			else:
 				fused_update = None
@@ -2975,7 +3385,7 @@ def umap_true_loss_optimization(
 						'embedding': embedding,
 						'attr_force': attr_force,
 						'alpha': alpha,
-						'neg_effects': neg_effects,
+						'neg_effects': epoch_neg_effects,
 						'clip_norm': repulsion_clip_norm,
 					}
 				repl_force = ibFFT_repulsive_sampling_GPU(
@@ -3012,7 +3422,7 @@ def umap_true_loss_optimization(
 				if fused_m2p_update_this_epoch:
 					fused_m2p_update_epochs += 1
 				else:
-					gpu_repl_postprocess = (True, neg_effects, cupy.float32(0.0))
+					gpu_repl_postprocess = (True, epoch_neg_effects, cupy.float32(0.0))
 		else:
 			if not is_gpu:
 				# H-2 FIX: pass shared workspace dict for buffer reuse.
@@ -3048,6 +3458,8 @@ def umap_true_loss_optimization(
 					p2m_diagnostics=p2m_epoch_diagnostics,
 					timing_diagnostics=ibfft_epoch_timing,
 					return_grid_context=need_grid_context,
+					fft_threads=fft_threads,
+					native_layout=native_layout,
 				)
 				if need_grid_context:
 					repl_force, grid_context = ibfft_result
@@ -3715,6 +4127,17 @@ def umap_true_loss_optimization(
 		time_costs[f'fft_stage_first_epoch_repl_time_p{order}'] = float(
 			fft_stage_first_epoch_repl_times[stage_index]
 		)
+	if not is_gpu:
+		time_costs['optimizer_numba_threads'] = optimizer_numba_threads
+		time_costs['optimizer_fft_threads'] = fft_threads
+		time_costs['optimizer_fft_threads_source'] = fft_thread_choice.source
+		time_costs['fftw_threading_type'] = str(
+			getattr(pyfftw_module, '_threading_type', None)
+		)
+		openmp_wait = get_openmp_wait_status()
+		time_costs['openmp_wait_action'] = openmp_wait['action']
+		time_costs['omp_wait_policy'] = os.environ.get('OMP_WAIT_POLICY', '')
+	time_costs.update(repulsion_schedule_state.summary())
 
 	if is_gpu: embedding = embedding.get()
 

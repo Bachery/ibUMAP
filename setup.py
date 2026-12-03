@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -242,7 +243,81 @@ def _cpu_atomic_extensions():
     ]
 
 
+def _tbb_prefixes() -> list[Path]:
+    prefixes = []
+    for value in (
+        os.environ.get("IBUMAP_TBB_ROOT"),
+        os.environ.get("CONDA_PREFIX"),
+        sys.prefix,
+    ):
+        if value:
+            prefixes.append(Path(value))
+    return list(dict.fromkeys(prefixes))
+
+
+def _find_tbb(prefixes) -> tuple[str, str] | None:
+    """Return (include_dir, library_dir) of the first prefix with oneTBB headers and libtbb."""
+    for prefix in prefixes:
+        include = Path(prefix) / "include"
+        if not (include / "oneapi" / "tbb" / "task_arena.h").is_file():
+            continue
+        for library_dir in (Path(prefix) / "lib", Path(prefix) / "lib64"):
+            if (library_dir / "libtbb.so").exists() or (library_dir / "libtbb.dylib").exists():
+                return str(include), str(library_dir)
+    return None
+
+
+def _cpu_tbb_extensions():
+    """Optional oneTBB layout kernels (ibumap.kernels.cpu._tbb_layout).
+
+    Built when oneTBB headers and libtbb are found in IBUMAP_TBB_ROOT,
+    CONDA_PREFIX or sys.prefix (Conda tbb-devel, or pip tbb-devel). The module
+    must load the same libtbb as Numba's TBB layer, so it is linked with an
+    rpath to that prefix. A failed build only skips the extension unless
+    IBUMAP_REQUIRE_TBB_EXT=1. The default flags target the baseline ISA of
+    the toolchain; IBUMAP_TBB_EXTRA_COMPILE_ARGS (space separated)
+    adds flags such as -march=native for a local build. -ffp-contract=off keeps the kernels
+    bitwise identical to the Numba kernels.
+    """
+    if os.environ.get("IBUMAP_DISABLE_TBB_EXT") == "1" or sys.platform == "win32":
+        return []
+    found = _find_tbb(_tbb_prefixes())
+    required = os.environ.get("IBUMAP_REQUIRE_TBB_EXT") == "1"
+    if found is None:
+        if required:
+            raise RuntimeError(
+                "IBUMAP_REQUIRE_TBB_EXT=1 but no oneTBB headers and libtbb were "
+                "found; install tbb-devel or set IBUMAP_TBB_ROOT"
+            )
+        return []
+    include_dir, library_dir = found
+    libraries = ["tbb", "dl"] if sys.platform.startswith("linux") else ["tbb"]
+    return [
+        Extension(
+            "ibumap.kernels.cpu._tbb_layout",
+            [str(Path("src") / "ibumap" / "kernels" / "cpu" / "_tbb_layout.cpp")],
+            language="c++",
+            include_dirs=[include_dir],
+            library_dirs=[library_dir],
+            libraries=libraries,
+            extra_compile_args=[
+                "-std=c++17",
+                "-O3",
+                "-ffp-contract=off",
+                "-DTBB_PREVIEW_PARALLEL_PHASE=1",
+                *shlex.split(os.environ.get("IBUMAP_TBB_EXTRA_COMPILE_ARGS", "")),
+            ],
+            extra_link_args=[f"-Wl,-rpath,{library_dir}"],
+            optional=not required,
+        )
+    ]
+
+
 setup(
-    ext_modules=[*_cpu_atomic_extensions(), *_optional_cuml_graph_extensions()],
+    ext_modules=[
+        *_cpu_atomic_extensions(),
+        *_cpu_tbb_extensions(),
+        *_optional_cuml_graph_extensions(),
+    ],
     cmdclass={"build_ext": OptionalCumlGraphBuildExt},
 )

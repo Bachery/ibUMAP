@@ -1,3 +1,4 @@
+import inspect
 from pathlib import Path
 import sys
 import unittest
@@ -5,6 +6,14 @@ from unittest.mock import patch
 
 import numpy as np
 from umap.layouts import optimize_layout_euclidean as umap_learn_optimize
+
+# umap-learn 0.6 defaults the low-level optimizer to "adam"; the 0.5.x SGD that
+# ibumap reproduces is available there as optimizer="compatibility".
+UMAP_LEARN_LEGACY_OPTIMIZER = (
+    {"optimizer": "compatibility"}
+    if "optimizer" in inspect.signature(umap_learn_optimize).parameters
+    else {}
+)
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -82,6 +91,7 @@ class UmapRngProtocolTest(unittest.TestCase):
             verbose=False,
             tqdm_kwds={"disable": True},
             move_other=True,
+            **UMAP_LEARN_LEGACY_OPTIMIZER,
         )
 
         actual_rng_state = self.rng_state.copy()

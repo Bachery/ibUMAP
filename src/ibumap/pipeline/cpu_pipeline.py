@@ -5,23 +5,28 @@ from dataclasses import dataclass
 from time import time
 from typing import Any, Dict, Optional
 
+import numba
 import numpy as np
 from scipy.sparse import isspmatrix_csr, issparse
 from sklearn.utils import check_random_state
 
+from .._repulsion_schedule import resolve_repulsion_schedule
 from ..config import EffectiveConfig
 from ..graph import (
     build_cpu_graph,
     build_cpu_graph_from_knn,
     resolve_cpu_graph_thread_policy,
+    resolve_cpu_knn_method,
 )
 from ..init import initialize_embedding_cpu
+from ..kernels.cpu.native_layout import resolve_native_layout, tbb_leave_policy
 from ..optimizers.ibumap_optimizer import umap_true_loss_optimization
 from ..optimizers.tfdp_optimizer import tfdp_optimization
 from ..optimizers.umap_optimizer import (
     umap_optimize_layout_euclidean,
     umap_optimize_layout_euclidean_synchronous,
 )
+from ..runtime.cpu_optimizer_threads import resolve_auto_optimizer_threads
 from ..runtime.workspace import CPUWorkspace
 from ..utils import (
     CPU_SAMPLING_DTYPE,
@@ -152,6 +157,7 @@ class CPUPipeline:
             "intervals_per_integer": cfg.fft.intervals_per_integer,
             "min_num_intervals": cfg.fft.min_num_intervals,
             "n_boxes_per_dim": cfg.fft.n_boxes_per_dim,
+            "fft_threads": cfg.fft.threads,
             "interpolation_schedule": cfg.fft.interpolation_schedule,
             "tfdp_alpha": cfg.tfdp.alpha,
             "tfdp_beta": cfg.tfdp.beta,
@@ -217,6 +223,13 @@ class CPUPipeline:
             "attraction_schedule_mode": attraction_schedule.schedule_mode,
             "attraction_calendar_memory_limit_bytes": attraction_schedule.calendar_memory_limit_bytes,
             "attraction_warp_min_degree": attraction_schedule.warp_min_degree,
+            "repulsion_schedule": resolve_repulsion_schedule(
+                self.model.config.ibumap.repulsion_schedule,
+                attraction_mode=self.model.config.ibumap.attraction_mode,
+                repulsion_mode=self.model.config.ibumap.repulsion_mode,
+                algorithm=self.model.config.runtime.algorithm,
+                device="cpu",
+            ),
             "sampling_random_state": self._random_seed("sampling"),
             "noise_random_state": self._random_seed("noise"),
             "numeric_dtype": self._dtype,
@@ -243,6 +256,9 @@ class CPUPipeline:
                 device=self.model.runtime.device,
             )
             self.model._time_costs.update(graph_thread_policy.diagnostics())
+            self.model._time_costs["graph_knn_method"] = resolve_cpu_knn_method(
+                X.shape[0], self.model.force_approximation_algorithm
+            )
             graph, _, _, _ = build_cpu_graph(
                 X,
                 n_neighbors=self.model.n_neighbors,
@@ -259,6 +275,7 @@ class CPUPipeline:
                 input_distance_func=self.model.input_distance_func,
                 sparse_data=False,
                 preserve_edge_order=self.model.runtime.algorithm == "umap",
+                force_approximation_algorithm=self.model.force_approximation_algorithm,
             )
             build_graph_time = time() - t0
 
@@ -503,6 +520,7 @@ class CPUPipeline:
                 spectral_max_span=init_cfg.spectral_max_span,
                 spectral_jitter_relative=init_cfg.spectral_jitter_relative,
                 spectral_jitter_max=init_cfg.spectral_jitter_max,
+                spectral_laplacian_precision=init_cfg.spectral_laplacian_precision,
                 report_duplicate_ratio=init_cfg.report_duplicate_ratio,
                 init_timing=init_timing,
                 init_diagnostics=init_diagnostics,
@@ -549,6 +567,50 @@ class CPUPipeline:
             )
         return init_embedding
 
+    def _optimize_ibumap(self, init_embedding, n_epochs, epochs_per_sample, legacy):
+        requested_threads = self.model.config.runtime.optimizer_threads
+        previous_threads = numba.get_num_threads() if requested_threads is not None else None
+        try:
+            if previous_threads is not None:
+                if requested_threads == "auto":
+                    threads = resolve_auto_optimizer_threads(self.state.n_vertices, previous_threads)
+                else:
+                    threads = min(previous_threads, requested_threads)
+                numba.set_num_threads(threads)
+            runtime = self.model.config.runtime
+            # Resolved after the thread mask so that native arenas match it.
+            native = resolve_native_layout(
+                runtime.optimizer_kernels,
+                runtime.optimizer_tbb_leave_policy,
+                numeric_dtype=self._dtype,
+                threads=numba.get_num_threads(),
+            )
+            native_layout = native.make_layout()
+            legacy = dict(legacy)
+            legacy["cpu_native_layout"] = native_layout
+            with tbb_leave_policy(native.leave_policy):
+                embedding, time_costs = umap_true_loss_optimization(
+                    init_embedding,
+                    self.state.edgesrc,
+                    self.state.edgetgt,
+                    self.state.weights,
+                    self.state.degrees,
+                    n_epochs,
+                    self.state.n_vertices,
+                    self.model.n_components,
+                    epochs_per_sample,
+                    self.model.negative_sample_rate,
+                    self.model.runtime.attraction_mode,
+                    self.model.runtime.repulsion_mode,
+                    "cpu",
+                    legacy,
+                )
+            time_costs.update(native.summary(native_layout))
+            return embedding, time_costs
+        finally:
+            if previous_threads is not None:
+                numba.set_num_threads(previous_threads)
+
     def _optimize_hybrid(self, init_embedding, legacy):
         if self.state is None:
             raise RuntimeError("Pipeline state is empty")
@@ -567,21 +629,8 @@ class CPUPipeline:
             dtype=CPU_SAMPLING_DTYPE,
         )
         ibumap_start = time()
-        embedding, ibumap_time_costs = umap_true_loss_optimization(
-            init_embedding,
-            self.state.edgesrc,
-            self.state.edgetgt,
-            self.state.weights,
-            self.state.degrees,
-            ibumap_epochs,
-            self.state.n_vertices,
-            self.model.n_components,
-            ibumap_epochs_per_sample,
-            self.model.negative_sample_rate,
-            "sampling",
-            "true_loss",
-            "cpu",
-            legacy,
+        embedding, ibumap_time_costs = self._optimize_ibumap(
+            init_embedding, ibumap_epochs, ibumap_epochs_per_sample, legacy
         )
         ibumap_wall_time = time() - ibumap_start
 
@@ -717,20 +766,10 @@ class CPUPipeline:
                     self.model._resolved_n_epochs,
                     dtype=CPU_SAMPLING_DTYPE,
                 )
-                embedding, opt_time = umap_true_loss_optimization(
+                embedding, opt_time = self._optimize_ibumap(
                     init_embedding,
-                    self.state.edgesrc,
-                    self.state.edgetgt,
-                    self.state.weights,
-                    self.state.degrees,
                     self.model._resolved_n_epochs,
-                    self.state.n_vertices,
-                    self.model.n_components,
                     epochs_per_sample,
-                    self.model.negative_sample_rate,
-                    self.model.runtime.attraction_mode,
-                    self.model.runtime.repulsion_mode,
-                    "cpu",
                     legacy,
                 )
             elif self.model.runtime.algorithm == "hybrid":
@@ -949,6 +988,7 @@ class CPUPipeline:
                 spectral_max_span=self.model.config.initialization.spectral_max_span,
                 spectral_jitter_relative=self.model.config.initialization.spectral_jitter_relative,
                 spectral_jitter_max=self.model.config.initialization.spectral_jitter_max,
+                spectral_laplacian_precision=self.model.config.initialization.spectral_laplacian_precision,
                 report_duplicate_ratio=self.model.config.initialization.report_duplicate_ratio,
                 init_timing=init_timing,
                 init_diagnostics=init_diagnostics,
@@ -1002,20 +1042,10 @@ class CPUPipeline:
                     fft_params=legacy,
                 )
         elif self.model.runtime.algorithm == "ibumap":
-            embedding, opt_time = umap_true_loss_optimization(
+            embedding, opt_time = self._optimize_ibumap(
                 init_embedding,
-                self.state.edgesrc,
-                self.state.edgetgt,
-                self.state.weights,
-                self.state.degrees,
                 self.model._resolved_n_epochs,
-                self.state.n_vertices,
-                self.model.n_components,
                 epochs_per_sample,
-                self.model.negative_sample_rate,
-                self.model.runtime.attraction_mode,
-                self.model.runtime.repulsion_mode,
-                "cpu",
                 legacy,
             )
         else:

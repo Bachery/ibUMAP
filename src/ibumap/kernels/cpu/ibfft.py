@@ -15,6 +15,7 @@ from pyfftw.interfaces.numpy_fft import rfft2
 from umap.utils import tau_rand_int
 from time import perf_counter, time
 from ..p2m import normalize_workspace_policy, resolve_p2m_mode
+from ...runtime.cpu_fft_threads import resolve_cpu_fft_threads
 from ..fft_grid import (
 	FFT_GRID_QUANTIZATION_STEPS_PER_OCTAVE,
 	quantize_fft_box_width,
@@ -29,8 +30,6 @@ try:
 except ImportError:  # Pure-Python installs retain a deterministic fallback.
 	_native_p2m_atomic = None
 pyfftw.interfaces.cache.enable()
-_n_fft_threads = int(os.environ.get("IBUMAP_FFT_THREADS", str(min(8, os.cpu_count() or 1))))
-pyfftw.config.NUM_THREADS = _n_fft_threads
 _FFTW_PLANNER_EFFORT = os.environ.get("IBUMAP_FFTW_PLANNER_EFFORT", "FFTW_ESTIMATE")
 _FFTW_ALIGNMENT = int(os.environ.get("IBUMAP_FFTW_ALIGNMENT", "64"))
 _FFTW_PLAN_KEY_PREFIX = "ibfft.fftw.plan."
@@ -139,8 +138,12 @@ def _bounds_scratch(workspace, chunks, dtype):
 	return tuple(arrays)
 
 
-def _fused_bounds_finite(values, workspace=None):
-	"""Return min, max and non-finite count using a deterministic merge."""
+def _fused_bounds_finite(values, workspace=None, native_layout=None):
+	"""Return min, max and non-finite count using a deterministic merge.
+
+	``native_layout`` (kernels/cpu/native_layout.py) runs the chunk scan in the
+	optional oneTBB extension; the chunks and the merge are the same.
+	"""
 
 	if values.size == 0:
 		raise ValueError("embedding must not be empty")
@@ -154,13 +157,24 @@ def _fused_bounds_finite(values, workspace=None):
 		chunks,
 		np.dtype(values.dtype),
 	)
-	_bounds_finite_partials(
-		values,
-		_CPU_FUSED_BOUNDS_CHUNK_SIZE,
-		partial_min,
-		partial_max,
-		partial_bad,
-	)
+	if native_layout is not None and native_layout.can_bound(
+		values, partial_min, partial_max, partial_bad
+	):
+		native_layout.bounds(
+			values,
+			_CPU_FUSED_BOUNDS_CHUNK_SIZE,
+			partial_min,
+			partial_max,
+			partial_bad,
+		)
+	else:
+		_bounds_finite_partials(
+			values,
+			_CPU_FUSED_BOUNDS_CHUNK_SIZE,
+			partial_min,
+			partial_max,
+			partial_bad,
+		)
 	minimum = np.inf
 	maximum = -np.inf
 	bad = 0
@@ -173,11 +187,15 @@ def _fused_bounds_finite(values, workspace=None):
 	return minimum, maximum, bad, chunks
 
 
-def _fft_plan_workspace_key(shape, float_dtype):
+def _resolve_fft_threads(threads):
+	return resolve_cpu_fft_threads(threads).threads
+
+
+def _fft_plan_workspace_key(shape, float_dtype, threads):
 	shape_token = "x".join(str(int(value)) for value in shape)
 	return (
 		f"{_FFTW_PLAN_KEY_PREFIX}{np.dtype(float_dtype).name}."
-		f"{shape_token}.threads{int(_n_fft_threads)}.{_FFTW_PLANNER_EFFORT}"
+		f"{shape_token}.threads{threads}.{_FFTW_PLANNER_EFFORT}"
 	)
 
 
@@ -187,10 +205,10 @@ def _drop_stale_fft_plan_bundles(workspace, keep_key):
 			del workspace[key]
 
 
-def _get_or_create_fft_plan_bundle(workspace, real_input, float_dtype):
+def _get_or_create_fft_plan_bundle(workspace, real_input, float_dtype, threads):
 	"""Return reusable pyFFTW R2C/C2R plans bound to workspace buffers."""
 
-	key = _fft_plan_workspace_key(real_input.shape, float_dtype)
+	key = _fft_plan_workspace_key(real_input.shape, float_dtype, threads)
 	bundle = workspace.get(key)
 	if bundle is not None and bundle.get("input") is real_input:
 		return bundle, True, 0.0
@@ -210,7 +228,7 @@ def _get_or_create_fft_plan_bundle(workspace, real_input, float_dtype):
 		axes=(-2, -1),
 		direction="FFTW_FORWARD",
 		flags=(_FFTW_PLANNER_EFFORT,),
-		threads=_n_fft_threads,
+		threads=threads,
 	)
 	inverse_plan = pyfftw.FFTW(
 		frequency,
@@ -218,7 +236,7 @@ def _get_or_create_fft_plan_bundle(workspace, real_input, float_dtype):
 		axes=(-2, -1),
 		direction="FFTW_BACKWARD",
 		flags=(_FFTW_PLANNER_EFFORT,),
-		threads=_n_fft_threads,
+		threads=threads,
 	)
 	bundle = {
 		"input": real_input,
@@ -974,6 +992,8 @@ def ibFFT_repulsive_sampling(
 	p2m_diagnostics = None,
 	timing_diagnostics = None,
 	fused_update = None,
+	fft_threads = None,
+	native_layout = None,
 ):
 	ibfft_total_start = perf_counter()
 	timing_values = {}
@@ -993,6 +1013,7 @@ def ibFFT_repulsive_sampling(
 		)
 
 	setup_start = perf_counter()
+	fft_threads = _resolve_fft_threads(fft_threads)
 	N = Y.shape[0]
 	float_dtype = np.dtype(Y.dtype)
 	if float_dtype not in (np.dtype(np.float32), np.dtype(np.float64)):
@@ -1008,7 +1029,7 @@ def ibFFT_repulsive_sampling(
 	if use_fused_bounds:
 		bounds_workspace = None if workspace_policy == 'minimal' else _ws
 		full_min_coord, full_max_coord, nonfinite_count, bounds_chunks = (
-			_fused_bounds_finite(Y, bounds_workspace)
+			_fused_bounds_finite(Y, bounds_workspace, native_layout)
 		)
 	else:
 		full_min_coord = None
@@ -1136,6 +1157,7 @@ def ibFFT_repulsive_sampling(
 		ibfft_kernel_subsample_radius_cells if ibfft_kernel_subsample_mode is not None else None,
 		ibfft_kernel_subsample_points if ibfft_kernel_subsample_mode is not None else None,
 		float(gamma), float(paraFactor), float(gauss_sigma),
+		fft_threads,
 	)
 	resolved_fft_kernel_cache = (
 		fft_kernel_cache if fft_kernel_cache is not None else _fft_kernel_cache
@@ -1223,7 +1245,7 @@ def ibFFT_repulsive_sampling(
 								   1:n_interpolation_points_1d+1] = np.fliplr(np.flipud(half_kernel))
 		_timed('kernel_build_time_s', kernel_build_start)
 		kernel_fft_start = perf_counter()
-		fft_kernel_tilde = rfft2(circulant_kernel_tilde)
+		fft_kernel_tilde = rfft2(circulant_kernel_tilde, threads=fft_threads)
 		_timed('kernel_fft_time_s', kernel_fft_start)
 		cache_store = resolved_fft_kernel_cache.store(_cache_key, fft_kernel_tilde)
 		if p2m_diagnostics is not None:
@@ -1314,7 +1336,12 @@ def ibFFT_repulsive_sampling(
 	box_idx = _get_or_alloc(
 		'box_idx', (N_ws, 2), dtype=np.int32, active_capacity=True
 	)
-	Box_idx(box_idx, Y, box_width, min_coord, n_boxes_per_dim, N)
+	if native_layout is not None and native_layout.can_box(
+		box_idx, Y, box_width, min_coord
+	):
+		native_layout.box(box_idx, Y, box_width, min_coord, n_boxes_per_dim, N)
+	else:
+		Box_idx(box_idx, Y, box_width, min_coord, n_boxes_per_dim, N)
 
 	if not use_p1_fast_path:
 		y_in_box = _get_or_alloc('y_in_box', (N_ws, 2), active_capacity=True)
@@ -1355,7 +1382,7 @@ def ibFFT_repulsive_sampling(
 	_mw_dim = 2 * n_boxes_per_dim * n_interpolation_points
 	mat_w = _get_or_alloc('mat_w', (n_terms, _mw_dim, _mw_dim), aligned=True)
 	fft_plan_bundle, fft_plan_cache_hit, fft_plan_build_time = (
-		_get_or_create_fft_plan_bundle(_ws, mat_w, float_dtype)
+		_get_or_create_fft_plan_bundle(_ws, mat_w, float_dtype, fft_threads)
 	)
 	timing_values['fft_plan_build_time_s'] = (
 		timing_values.get('fft_plan_build_time_s', 0.0)
@@ -1423,7 +1450,26 @@ def ibFFT_repulsive_sampling(
 	# 9.计算最终每个点在 x 和 y 方向上的斥力
 	m2p_start = perf_counter()
 	if use_p1_fast_path:
-		if fused_update_enabled:
+		if fused_update_enabled and (
+			native_layout is not None
+			and Y is fused_embedding
+			and native_layout.can_update(
+				fused_embedding, fused_attr_force, box_idx, output, fused_neg_effects
+			)
+		):
+			native_layout.fused_update(
+				fused_embedding,
+				fused_attr_force,
+				box_idx,
+				output,
+				n_boxes_per_dim,
+				N,
+				fused_alpha,
+				fused_neg_effects,
+				fused_clip_enabled,
+				fused_clip_norm,
+			)
+		elif fused_update_enabled:
 			NegF_p1_fused_update(
 				fused_embedding,
 				fused_attr_force,

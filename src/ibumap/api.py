@@ -40,8 +40,11 @@ from .config import (
     LocalExactRepulsionConfig,
     NoiseConfig,
     NumericsConfig,
+    OptimizerKernels,
+    OptimizerThreads,
     RNGLifecycle,
     RuntimeConfig,
+    TBBLeavePolicy,
     TFDPConfig,
     UMAPConfig,
     UMAPSGDUpdateMode,
@@ -283,6 +286,10 @@ def _validate_effective_config(config: ConfigBundle) -> None:
         raise ValueError(
             "repulsion_mode is only configurable for algorithm='ibumap' or 'hybrid'"
         )
+    if algorithm not in ("ibumap", "hybrid") and config.ibumap.repulsion_schedule not in ("auto", "constant"):
+        raise ValueError(
+            "repulsion_schedule is only configurable for algorithm='ibumap' or 'hybrid'"
+        )
     if algorithm == "hybrid":
         if config.ibumap.attraction_mode != "sampling":
             raise ValueError(
@@ -438,6 +445,33 @@ def _build_effective_config(
     _merge_flat_field(runtime_cfg, "workspace_policy", "workspace_policy", flat_values, provided, config_was_supplied=supplied["runtime"], canonical_name="runtime.workspace_policy")
     _merge_flat_field(runtime_cfg, "workspace_limit_bytes", "workspace_limit_bytes", flat_values, provided, config_was_supplied=supplied["runtime"], canonical_name="runtime.workspace_limit_bytes", normalize=lambda value: None if value is None else int(value))
     _merge_flat_field(runtime_cfg, "verbose", "verbose", flat_values, provided, config_was_supplied=supplied["runtime"], canonical_name="runtime.verbose", normalize=bool)
+    _merge_flat_field(
+        runtime_cfg,
+        "optimizer_threads",
+        "optimizer_threads",
+        flat_values,
+        provided,
+        config_was_supplied=supplied["runtime"],
+        canonical_name="runtime.optimizer_threads",
+    )
+    _merge_flat_field(
+        runtime_cfg,
+        "optimizer_kernels",
+        "optimizer_kernels",
+        flat_values,
+        provided,
+        config_was_supplied=supplied["runtime"],
+        canonical_name="runtime.optimizer_kernels",
+    )
+    _merge_flat_field(
+        runtime_cfg,
+        "optimizer_tbb_leave_policy",
+        "optimizer_tbb_leave_policy",
+        flat_values,
+        provided,
+        config_was_supplied=supplied["runtime"],
+        canonical_name="runtime.optimizer_tbb_leave_policy",
+    )
     runtime_cfg.__post_init__()
 
     graph_fields = (
@@ -449,6 +483,7 @@ def _build_effective_config(
         ("low_memory", "low_memory", bool),
         ("set_op_mix_ratio", "set_op_mix_ratio", float),
         ("local_connectivity", "local_connectivity", float),
+        ("force_approximation_algorithm", "force_approximation_algorithm", bool),
     )
     for field_name, flat_name, normalize in graph_fields:
         _merge_flat_field(graph_cfg, field_name, flat_name, flat_values, provided, config_was_supplied=supplied["graph"], canonical_name=f"graph.{field_name}", normalize=normalize)
@@ -505,6 +540,7 @@ def _build_effective_config(
         ("spectral_max_span", "spectral_max_span", float),
         ("spectral_jitter_relative", "spectral_jitter_relative", float),
         ("spectral_jitter_max", "spectral_jitter_max", float),
+        ("spectral_laplacian_precision", "spectral_laplacian_precision", str),
         ("report_duplicate_ratio", "report_duplicate_ratio", bool),
     )
     for field_name, flat_name, normalize in init_fields:
@@ -595,6 +631,7 @@ def _build_effective_config(
 
     _merge_flat_field(ibumap_cfg, "attraction_mode", "attraction_mode", flat_values, provided, config_was_supplied=supplied["ibumap"], canonical_name="ibumap.attraction_mode")
     _merge_flat_field(ibumap_cfg, "repulsion_mode", "repulsion_mode", flat_values, provided, config_was_supplied=supplied["ibumap"], canonical_name="ibumap.repulsion_mode")
+    _merge_flat_field(ibumap_cfg, "repulsion_schedule", "repulsion_schedule", flat_values, provided, config_was_supplied=supplied["ibumap"], canonical_name="ibumap.repulsion_schedule", normalize=str)
     experimental = deepcopy(ibumap_cfg.experimental)
 
     noise = deepcopy(experimental.noise)
@@ -816,6 +853,7 @@ class IBUMAP:
         spectral_max_span: float = 0.1,
         spectral_jitter_relative: float = 1e-4,
         spectral_jitter_max: float = 1e-4,
+        spectral_laplacian_precision: str = "auto",
         report_duplicate_ratio: bool = False,
         min_dist: float = 0.2,
         spread: float = 1.0,
@@ -855,6 +893,7 @@ class IBUMAP:
         verbose: bool = False,
         set_op_mix_ratio: float = 1.0,
         local_connectivity: float = 1.0,
+        force_approximation_algorithm: bool = False,
         tqdm_kwds: Optional[Dict[str, Any]] = None,
         noise_mode: str = "none",
         noise_scale: float = 0.0,
@@ -930,7 +969,11 @@ class IBUMAP:
         attraction_warp_min_degree: int = 8,
         umap_sgd_update_mode: UMAPSGDUpdateMode = "asynchronous",
         rng_lifecycle: RNGLifecycle = "independent",
+        repulsion_schedule: str = "auto",
         *,
+        optimizer_threads: OptimizerThreads = "auto",
+        optimizer_kernels: OptimizerKernels = "numba",
+        optimizer_tbb_leave_policy: TBBLeavePolicy = "default",
         runtime: Optional[RuntimeConfig] = None,
         graph: Optional[GraphConfig] = None,
         umap: Optional[UMAPConfig] = None,
@@ -1012,6 +1055,7 @@ class IBUMAP:
         spectral_max_span = cfg.initialization.spectral_max_span
         spectral_jitter_relative = cfg.initialization.spectral_jitter_relative
         spectral_jitter_max = cfg.initialization.spectral_jitter_max
+        spectral_laplacian_precision = cfg.initialization.spectral_laplacian_precision
         report_duplicate_ratio = cfg.initialization.report_duplicate_ratio
         min_dist = cfg.umap.min_dist
         spread = cfg.umap.spread
@@ -1043,6 +1087,7 @@ class IBUMAP:
         verbose = cfg.runtime.verbose
         set_op_mix_ratio = cfg.graph.set_op_mix_ratio
         local_connectivity = cfg.graph.local_connectivity
+        force_approximation_algorithm = cfg.graph.force_approximation_algorithm
         tqdm_kwds = cfg.cpu_umap.tqdm_kwds
         noise_mode = experimental.noise.mode
         noise_scale = experimental.noise.scale
@@ -1228,6 +1273,7 @@ class IBUMAP:
         self.verbose = bool(verbose)
         self.set_op_mix_ratio = float(set_op_mix_ratio)
         self.local_connectivity = float(local_connectivity)
+        self.force_approximation_algorithm = bool(force_approximation_algorithm)
         self.tqdm_kwds = tqdm_kwds
 
         supported_damping_modes = ("weighted_degree", "degree")
@@ -1506,14 +1552,13 @@ class IBUMAP:
             self._runtime_compat = deepcopy(value)
             return
         candidate = deepcopy(self.config)
-        candidate.runtime = RuntimeConfig(
+        candidate.runtime = replace(
+            candidate.runtime,
             algorithm=value.algorithm,
             device=value.device,
             graph_backend=value.graph_backend,
-            random_state=candidate.runtime.random_state,
             workspace_policy=value.workspace_policy,
             workspace_limit_bytes=value.workspace_limit_bytes,
-            verbose=candidate.runtime.verbose,
         )
         candidate.ibumap.attraction_mode = value.attraction_mode
         candidate.ibumap.repulsion_mode = value.repulsion_mode
@@ -2505,6 +2550,7 @@ _LEGACY_CONFIG_PATHS = {
     "spectral_max_span": ("initialization", "spectral_max_span"),
     "spectral_jitter_relative": ("initialization", "spectral_jitter_relative"),
     "spectral_jitter_max": ("initialization", "spectral_jitter_max"),
+    "spectral_laplacian_precision": ("initialization", "spectral_laplacian_precision"),
     "report_duplicate_ratio": ("initialization", "report_duplicate_ratio"),
     "min_dist": ("umap", "min_dist"),
     "spread": ("umap", "spread"),
@@ -2526,9 +2572,13 @@ _LEGACY_CONFIG_PATHS = {
     "low_memory": ("graph", "low_memory"),
     "set_op_mix_ratio": ("graph", "set_op_mix_ratio"),
     "local_connectivity": ("graph", "local_connectivity"),
+    "force_approximation_algorithm": ("graph", "force_approximation_algorithm"),
     "random_state": ("runtime", "random_state"),
     "workspace_policy": ("runtime", "workspace_policy"),
     "workspace_limit_bytes": ("runtime", "workspace_limit_bytes"),
+    "optimizer_threads": ("runtime", "optimizer_threads"),
+    "optimizer_kernels": ("runtime", "optimizer_kernels"),
+    "optimizer_tbb_leave_policy": ("runtime", "optimizer_tbb_leave_policy"),
     "p2m_mode": ("fft", "p2m_mode"),
     "fft_kernel_cache_policy": ("fft", "kernel_cache_policy"),
     "fft_kernel_cache_limit_bytes": ("fft", "kernel_cache_limit_bytes"),
@@ -2583,6 +2633,7 @@ _LEGACY_CONFIG_PATHS = {
         "calendar_memory_limit_bytes",
     ),
     "attraction_warp_min_degree": ("ibumap", "experimental", "attraction_schedule", "warp_min_degree"),
+    "repulsion_schedule": ("ibumap", "repulsion_schedule"),
 }
 
 for _legacy_name, _config_path in _LEGACY_CONFIG_PATHS.items():

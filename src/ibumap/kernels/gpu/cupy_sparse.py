@@ -62,6 +62,70 @@ def _component_min_vertex_int32_kernel():
     )
 
 
+@lru_cache(maxsize=None)
+def _csr_count_due_entries_kernel():
+    import cupy as cp
+
+    return cp.RawKernel(
+        r"""
+        extern "C" __global__
+        void ibumap_csr_count_due_entries(
+            const int n_rows,
+            const int* indptr,
+            const float* epoch_of_next_sample,
+            const int epoch_itr,
+            int* counts
+        ) {
+            const int row = blockDim.x * blockIdx.x + threadIdx.x;
+            if (row >= n_rows) {
+                return;
+            }
+            int total = 0;
+            for (
+                int position = indptr[row];
+                position < indptr[row + 1];
+                ++position
+            ) {
+                // Same comparison as UMAP_AttrForce_sampling_cu.
+                if (epoch_of_next_sample[position] <= epoch_itr) {
+                    ++total;
+                }
+            }
+            counts[row] = total;
+        }
+        """,
+        "ibumap_csr_count_due_entries",
+    )
+
+
+def count_due_csr_entries_cupy(indptr, epoch_of_next_sample, epoch_itr, counts):
+    """Count, per CSR row, the entries the sampling calendar activates now.
+
+    Must run before the attraction kernel advances ``epoch_of_next_sample``.
+    ``indptr`` is int32, ``epoch_of_next_sample`` float32 and ``counts`` an
+    int32 output of one entry per row. Integer counts make the result
+    independent of thread scheduling.
+    """
+
+    n_rows = int(counts.shape[0])
+    if n_rows == 0:
+        return counts
+    threads = 256
+    blocks = (n_rows + threads - 1) // threads
+    _csr_count_due_entries_kernel()(
+        (blocks,),
+        (threads,),
+        (
+            np.int32(n_rows),
+            indptr,
+            epoch_of_next_sample,
+            np.int32(epoch_itr),
+            counts,
+        ),
+    )
+    return counts
+
+
 def deterministic_csr_row_sum_cupy(graph):
     """Sum each float32 CSR row in its stored left-to-right order.
 
@@ -152,5 +216,6 @@ def canonicalize_component_labels_cupy(labels, n_components: int):
 
 __all__ = [
     "canonicalize_component_labels_cupy",
+    "count_due_csr_entries_cupy",
     "deterministic_csr_row_sum_cupy",
 ]

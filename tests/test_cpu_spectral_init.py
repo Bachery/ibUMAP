@@ -46,6 +46,23 @@ class CPUSpectralInitTest(unittest.TestCase):
         )
         with self.assertRaisesRegex(ValueError, "greater than k \\+ 1"):
             resolve_component_ncv(component_n=4, k=3, user_ncv=None)
+        # CPU (SciPy) semantics: cap at n and admit k + 1 vertices.
+        self.assertEqual(
+            resolve_component_ncv(
+                component_n=15, k=3, user_ncv=64, allow_ncv_equal_n=True
+            ),
+            15,
+        )
+        self.assertEqual(
+            resolve_component_ncv(
+                component_n=4, k=3, user_ncv=None, allow_ncv_equal_n=True
+            ),
+            4,
+        )
+        with self.assertRaisesRegex(ValueError, "greater than k for eigsh"):
+            resolve_component_ncv(
+                component_n=3, k=3, user_ncv=None, allow_ncv_equal_n=True
+            )
 
     def test_large_spectral_defaults_are_backend_specific(self):
         cpu = resolve_spectral_defaults(
@@ -110,7 +127,8 @@ class CPUSpectralInitTest(unittest.TestCase):
         self.assertEqual(
             calls,
             [
-                {"component_n": 5, "ncv": 4, "maxiter": 25, "tol": 1e-4},
+                # SciPy caps umap-learn's count at n, so the CPU path does too.
+                {"component_n": 5, "ncv": 5, "maxiter": 25, "tol": 1e-4},
                 {"component_n": 15, "ncv": 7, "maxiter": 75, "tol": 1e-4},
             ],
         )
@@ -142,7 +160,7 @@ class CPUSpectralInitTest(unittest.TestCase):
             )
 
         self.assertTrue(np.isfinite(result).all())
-        self.assertEqual(calls, [(5, 4), (15, 14)])
+        self.assertEqual(calls, [(5, 5), (15, 15)])
 
     def test_nonfinite_eigensolver_output_falls_back(self):
         graph = self._disconnected_cycles((8,))
@@ -218,7 +236,7 @@ class CPUSpectralInitTest(unittest.TestCase):
                 {},
             )
 
-    def test_spectral_jitter_is_added_after_final_normalization(self):
+    def test_v010_box10_jitter_is_added_after_final_normalization(self):
         graph = self._disconnected_cycles((3,))
         data = np.zeros((3, 2), dtype=np.float32)
         spectral_layout = np.asarray(
@@ -247,6 +265,7 @@ class CPUSpectralInitTest(unittest.TestCase):
                 np.random.RandomState(seed),
                 "euclidean",
                 {},
+                spectral_scale_policy="v010_box10",
                 init_timing=timing,
                 init_diagnostics=diagnostics,
             )
@@ -265,7 +284,7 @@ class CPUSpectralInitTest(unittest.TestCase):
         self.assertNotIn("init_duplicate_ratio", diagnostics)
         self.assertIn("init_jitter_time", timing)
 
-    def test_fft_compact_policy_preserves_small_spectral_range(self):
+    def test_v010_compact_policy_preserves_small_spectral_range(self):
         graph = self._disconnected_cycles((3,))
         data = np.zeros((3, 2), dtype=np.float32)
         spectral_layout = np.asarray(
@@ -286,7 +305,7 @@ class CPUSpectralInitTest(unittest.TestCase):
                 np.random.RandomState(44),
                 "euclidean",
                 {},
-                spectral_scale_policy="fft_compact",
+                spectral_scale_policy="v010_compact",
                 spectral_jitter_relative=0.0,
                 init_diagnostics=diagnostics,
             )
@@ -297,7 +316,7 @@ class CPUSpectralInitTest(unittest.TestCase):
             raw_span,
             places=7,
         )
-        self.assertEqual(diagnostics["init_spectral_scale_policy"], "fft_compact")
+        self.assertEqual(diagnostics["init_spectral_scale_policy"], "v010_compact")
         self.assertEqual(diagnostics["init_spectral_scale_factor"], 1.0)
         self.assertAlmostEqual(
             diagnostics["init_spectral_final_global_span"],
@@ -306,7 +325,7 @@ class CPUSpectralInitTest(unittest.TestCase):
         )
         self.assertEqual(diagnostics["init_final_jitter_scale"], 0.0)
 
-    def test_fft_compact_policy_caps_large_spectral_range(self):
+    def test_v010_compact_policy_caps_large_spectral_range(self):
         graph = self._disconnected_cycles((3,))
         data = np.zeros((3, 2), dtype=np.float32)
         spectral_layout = np.asarray(
@@ -327,7 +346,7 @@ class CPUSpectralInitTest(unittest.TestCase):
                 np.random.RandomState(45),
                 "euclidean",
                 {},
-                spectral_scale_policy="fft_compact",
+                spectral_scale_policy="v010_compact",
                 spectral_max_span=0.1,
                 spectral_jitter_relative=0.0,
                 init_diagnostics=diagnostics,
@@ -399,6 +418,7 @@ class CPUSpectralInitTest(unittest.TestCase):
                         np.random.RandomState(45),
                         "euclidean",
                         {},
+                        spectral_scale_policy="v010_box10",
                         init_diagnostics=run_diagnostics,
                     )
                 )
@@ -449,6 +469,7 @@ class CPUSpectralInitTest(unittest.TestCase):
                 np.random.RandomState(47),
                 "euclidean",
                 {},
+                spectral_scale_policy="v010_box10",
                 report_duplicate_ratio=True,
                 init_timing=timing,
                 init_diagnostics=diagnostics,
@@ -551,7 +572,8 @@ class CPUSpectralInitTest(unittest.TestCase):
             "init_solver_setup_time",
             "init_eigensolver_time",
             "init_postprocess_time",
-            "init_jitter_time",
+            # The default "umap" policy adds its noise inside the global scaling.
+            "init_spectral_cast_scale_time",
             "init_normalize_time",
         ):
             self.assertIn(key, timing)

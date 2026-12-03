@@ -43,6 +43,9 @@ REGISTRY_VERSION = "2026-07-21"
 IBUMAP_PATHS = {"ibumap_cpu", "ibumap_cuda", "ibumap_metal"}
 HYBRID = {"hybrid_cpu"}
 CPU_UMAP = {"cpu_umap_async", "cpu_umap_sync"}
+CPU_IBUMAP_OPTIMIZER = {
+    "ibumap_cpu", "hybrid_cpu", "fixed_knn", "optimization_only", "update_embedding"
+}
 TFDP = {"tfdp_cpu", "tfdp_cuda"}
 CUMl = {"cuml_umap_baseline"}
 IBUMAP_FAMILY = IBUMAP_PATHS | HYBRID
@@ -60,6 +63,7 @@ GROUPS: list[tuple[set[str], str, set[str], str, str]] = [
     (_names("runtime graph umap initialization fft ibumap cpu_umap hybrid tfdp constraints diagnostics"), "canonical_config", set(PATH_LABELS), "supported", "Canonical grouped constructor configuration."),
     (_names("algorithm device"), "public_core", FULL_PIPELINE, "supported", "Selects the canonical implementation path."),
     (_names("attraction_mode repulsion_mode"), "ibumap_core", IBUMAP_FAMILY | {"fixed_knn", "optimization_only", "update_embedding"}, "supported", "ibUMAP force formulation selector."),
+    (_names("repulsion_schedule"), "ibumap_core", IBUMAP_FAMILY | {"fixed_knn", "optimization_only", "update_embedding"}, "supported", "Per-epoch weight of the dense repulsive field: auto (default; event for ibumap/hybrid on CPU/CUDA with sampling attraction and true-loss repulsion, constant otherwise), constant (v0.1.0), skip0, event, or ramp_global. Explicit non-constant schedules require attraction_mode='sampling' and repulsion_mode='true_loss'; Metal runs constant."),
     (_names("graph_backend"), "graph", FULL_PIPELINE, "supported", "Resolved to cpu on CPU/Metal and cuml on CUDA full-pipeline runs; bypassed by fixed-input entrypoints."),
     (_names("workspace_policy workspace_limit_bytes"), "public_core", IBUMAP_FAMILY | {"fixed_knn", "optimization_only", "update_embedding"}, "supported", "Controls reusable ibUMAP workspace retention and the budget used by automatic P2M mode selection."),
     (_names("p2m_mode"), "ibumap_core", IBUMAP_FAMILY | {"fixed_knn", "optimization_only", "update_embedding"}, "supported", "Selects automatic, atomic, block-atomic, segmented, or serial point-to-mesh accumulation."),
@@ -72,11 +76,15 @@ GROUPS: list[tuple[set[str], str, set[str], str, str]] = [
     (_names("negative_sample_rate learning_rate"), "ibumap_core", IBUMAP_FAMILY | CPU_UMAP | {"fixed_knn", "optimization_only", "update_embedding"}, "supported", "UMAP/ibUMAP optimization controls; not forwarded to cuML and not consumed by the selected tFDP exact path."),
     (_names("refinement_fraction refinement_learning_rate refinement_negative_sample_rate"), "hybrid", HYBRID | {"optimization_only"}, "supported", "Independent CPU UMAP refinement-stage schedule and sampling controls."),
     (_names("random_state"), "initialization", FULL_PIPELINE | {"fixed_knn", "optimization_only", "update_embedding"}, "supported", "Root random state. CPU UMAP uses independent graph/init/sampling streams by default or one call-scoped RandomState when rng_lifecycle='shared_rng'. An explicit NoiseConfig.seed/noise_seed overrides only the derived noise stream."),
-    (_names("init spectral_method spectral_tol spectral_maxiter spectral_ncv spectral_auto_defaults spectral_scale_policy spectral_max_span spectral_jitter_relative spectral_jitter_max report_duplicate_ratio"), "initialization", INTERNAL | {"fixed_knn", "update_embedding"}, "supported", "Initialization method, spectral eigensolver controls, FFT-aware spectral range policy, and optional exact duplicate-ratio reporting."),
+    (_names("init spectral_method spectral_tol spectral_maxiter spectral_ncv spectral_auto_defaults spectral_scale_policy spectral_max_span spectral_jitter_relative spectral_jitter_max spectral_laplacian_precision report_duplicate_ratio"), "initialization", INTERNAL | {"fixed_knn", "update_embedding"}, "supported", "Initialization method, spectral eigensolver controls, spectral post-processing (scale) policy, and optional exact duplicate-ratio reporting."),
     (_names("metric"), "graph", INTERNAL | {"fixed_knn", "update_embedding"}, "supported", "Used by internal graph/initialization paths; current cuML baseline adapter does not forward it."),
     (_names("metric_kwds"), "graph", INTERNAL | {"fixed_knn", "update_embedding"}, "supported", "Used by CPU graph, CUDA cuML graph construction, and CPU/GPU initialization."),
     (_names("n_jobs low_memory"), "graph", {"ibumap_cpu", "ibumap_metal", "cpu_umap_async", "cpu_umap_sync", "tfdp_cpu"}, "supported", "CPU nearest-neighbor search, including the Metal hybrid pipeline."),
+    ({"optimizer_threads"}, "public_core", CPU_IBUMAP_OPTIMIZER, "supported", "Caps the caller's Numba thread mask during CPU ibUMAP optimization. Default 'auto' caps at 8 below 500,000 points or 16 from 500,000 points on Linux with TBB and pthreads FFTW, subject to CPU availability, and otherwise inherits the mask. None always inherits the mask."),
+    ({"optimizer_kernels"}, "public_core", CPU_IBUMAP_OPTIMIZER, "supported", "Selects the CPU ibUMAP layout kernels: numba (default), native (C++ kernels of the optional oneTBB extension in a persistent arena sized to the optimizer mask; bitwise identical; raises when the extension, Numba's TBB layer, a single oneTBB runtime or a float32 layout is missing), or auto (native when available). Float64 layouts, soft constraints, p > 1 interpolation and calendar attraction schedules keep the Numba kernels."),
+    ({"optimizer_tbb_leave_policy"}, "public_core", CPU_IBUMAP_OPTIMIZER, "supported", "oneTBB worker leave policy held during CPU ibUMAP optimization: default, fast (workers leave idle arenas at once; needs the optional extension built against oneTBB 2023.1 or newer and Numba's TBB layer; raises otherwise), or auto (fast when available). Results are unchanged."),
     (_names("angular_rp_forest"), "graph", {"ibumap_cpu", "ibumap_metal", "cpu_umap_async", "cpu_umap_sync", "tfdp_cpu", "fixed_knn"}, "supported", "CPU nearest-neighbor and fuzzy-graph construction; fixed-KNN CUDA and the Metal hybrid path build the fuzzy graph on CPU."),
+    (_names("force_approximation_algorithm"), "graph", {"ibumap_cpu", "ibumap_metal", "cpu_umap_async", "cpu_umap_sync", "tfdp_cpu"}, "supported", "As in umap-learn: CPU graph construction uses the full pairwise distance matrix below 4,096 samples and NN-Descent otherwise; True always uses NN-Descent. Ignored by entrypoints that take a caller-provided KNN or graph and by CUDA, which follows cuML's rule."),
     (_names("set_op_mix_ratio local_connectivity"), "graph", {"ibumap_cpu", "ibumap_cuda", "ibumap_metal", "cpu_umap_async", "cpu_umap_sync", "tfdp_cpu", "tfdp_cuda", "fixed_knn"}, "supported", "Fuzzy-graph construction controls for CPU, CUDA, and Metal hybrid paths; fixed-KNN accelerator paths build the fuzzy graph on CPU."),
     (_names("verbose"), "public_core", FULL_PIPELINE | {"fixed_knn", "update_embedding"}, "supported", "Controls available graph/optimizer logging; not consistently forwarded to the cuML estimator."),
     (_names("tqdm_kwds"), "cpu_umap_auxiliary", CPU_UMAP | {"fixed_knn", "optimization_only", "update_embedding"}, "auxiliary", "CPU UMAP progress bar only."),
@@ -107,6 +115,9 @@ FLAT_TO_CANONICAL = {
     "random_state": "runtime.random_state",
     "workspace_policy": "runtime.workspace_policy",
     "workspace_limit_bytes": "runtime.workspace_limit_bytes",
+    "optimizer_threads": "runtime.optimizer_threads",
+    "optimizer_kernels": "runtime.optimizer_kernels",
+    "optimizer_tbb_leave_policy": "runtime.optimizer_tbb_leave_policy",
     "p2m_mode": "fft.p2m_mode",
     "verbose": "runtime.verbose",
     "n_neighbors": "graph.n_neighbors",
@@ -117,6 +128,7 @@ FLAT_TO_CANONICAL = {
     "low_memory": "graph.low_memory",
     "set_op_mix_ratio": "graph.set_op_mix_ratio",
     "local_connectivity": "graph.local_connectivity",
+    "force_approximation_algorithm": "graph.force_approximation_algorithm",
     "n_components": "umap.n_components",
     "n_epochs": "umap.n_epochs",
     "init": "initialization.init",
@@ -129,6 +141,7 @@ FLAT_TO_CANONICAL = {
     "spectral_max_span": "initialization.spectral_max_span",
     "spectral_jitter_relative": "initialization.spectral_jitter_relative",
     "spectral_jitter_max": "initialization.spectral_jitter_max",
+    "spectral_laplacian_precision": "initialization.spectral_laplacian_precision",
     "report_duplicate_ratio": "initialization.report_duplicate_ratio",
     "min_dist": "umap.min_dist",
     "spread": "umap.spread",
@@ -156,6 +169,7 @@ FLAT_TO_CANONICAL = {
     "fft_kernel_cache_max_entries": "fft.kernel_cache_max_entries",
     "attraction_mode": "ibumap.attraction_mode",
     "repulsion_mode": "ibumap.repulsion_mode",
+    "repulsion_schedule": "ibumap.repulsion_schedule",
     "noise_config": "ibumap.experimental.noise",
     "noise_mode": "ibumap.experimental.noise.mode",
     "noise_scale": "ibumap.experimental.noise.scale",
@@ -235,11 +249,13 @@ DEFAULT_RESULT_NAMES = _names(
     "algorithm device n_components n_neighbors n_epochs min_dist spread "
     "repulsion_strength negative_sample_rate learning_rate refinement_fraction "
     "refinement_learning_rate refinement_negative_sample_rate random_state metric "
-    "metric_kwds set_op_mix_ratio local_connectivity init spectral_method "
+    "metric_kwds set_op_mix_ratio local_connectivity force_approximation_algorithm "
+    "init spectral_method "
     "spectral_tol spectral_maxiter spectral_ncv spectral_auto_defaults "
     "spectral_scale_policy spectral_max_span spectral_jitter_relative "
-    "spectral_jitter_max report_duplicate_ratio fft_config attraction_mode "
-    "repulsion_mode ibfft_kernel_clip fft_kernel_cache_policy "
+    "spectral_jitter_max spectral_laplacian_precision report_duplicate_ratio "
+    "fft_config attraction_mode "
+    "repulsion_mode repulsion_schedule ibfft_kernel_clip fft_kernel_cache_policy "
     "fft_kernel_cache_limit_bytes fft_kernel_cache_max_entries "
     "umap_epsilon attraction_degree_damping "
     "attraction_degree_damping_mode attraction_degree_damping_ref "
@@ -248,7 +264,8 @@ DEFAULT_RESULT_NAMES = _names(
     "attraction_warp_min_degree"
 )
 DEFAULT_RUNTIME_NAMES = DEFAULT_RESULT_NAMES | _names(
-    "graph_backend n_jobs low_memory angular_rp_forest verbose deterministic workspace_policy"
+    "graph_backend n_jobs low_memory angular_rp_forest verbose deterministic workspace_policy optimizer_threads "
+    "optimizer_kernels optimizer_tbb_leave_policy"
 )
 DEFAULT_RESULT_QUALIFIED = {
     "initialization.init",
@@ -261,6 +278,7 @@ DEFAULT_RESULT_QUALIFIED = {
     "initialization.spectral_max_span",
     "initialization.spectral_jitter_relative",
     "initialization.spectral_jitter_max",
+    "initialization.spectral_laplacian_precision",
     "initialization.report_duplicate_ratio",
     "umap.epsilon",
     "fft.n_interpolation_points",
@@ -335,6 +353,11 @@ def _canonical_metadata(name: str) -> tuple[str, set[str], str, str]:
     aliases = CANONICAL_TO_FLAT.get(name, [])
     if aliases:
         return _metadata_for(aliases[0])
+    if name == "fft.threads":
+        return (
+            "ibumap_core", CPU_IBUMAP_OPTIMIZER | {"tfdp_cpu"}, "supported",
+            "Thread count passed to CPU FFTW transforms. None uses IBUMAP_FFT_THREADS, else min(8, available CPUs), or 1 with an OpenMP pyFFTW wheel whose runtime is not passive. Set it explicitly for bitwise-reproducible large-grid runs.",
+        )
     root = name.split(".", 1)[0]
     if root == "runtime":
         return "public_core", set(FULL_PIPELINE), "supported", "Canonical runtime selection field."
@@ -375,7 +398,11 @@ def _record(
     used = set(used_by)
     base_name = name.rsplit(".", 1)[-1]
     affects_result = name in DEFAULT_RESULT_QUALIFIED or base_name in DEFAULT_RESULT_NAMES
-    affects_runtime = name in DEFAULT_RESULT_QUALIFIED or base_name in DEFAULT_RUNTIME_NAMES
+    affects_runtime = (
+        name in DEFAULT_RESULT_QUALIFIED
+        or base_name in DEFAULT_RUNTIME_NAMES
+        or name in {"fft.threads", "FFTConfig.threads"}
+    )
     if status == "unused":
         affects_result = False
         affects_runtime = False
@@ -487,6 +514,8 @@ def build_parameter_usage_registry() -> list[dict[str, Any]]:
                     "optimization_only",
                     "update_embedding",
                 }
+            elif config_type is FFTConfig and field.name == "threads":
+                _, leaf_used_by, leaf_status, leaf_notes = _canonical_metadata("fft.threads")
             else:
                 leaf_used_by = set(used_by)
             records.append(

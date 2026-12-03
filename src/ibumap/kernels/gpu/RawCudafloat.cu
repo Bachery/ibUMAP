@@ -1006,6 +1006,127 @@ extern "C" __global__ void UMAP_ApplyForce_cu(
 	}
 }
 
+// Repulsion schedules (ibumap._repulsion_schedule): the sampling attraction
+// kernels above plus a per-row count a_i(t) of the entries activated this
+// epoch, written in the same pass, and with write_weights the event weight
+// active * unit (the repulsion_schedule='event' neg_effects). The force
+// arithmetic is unchanged; the counts equal those of
+// ibumap_csr_count_due_entries (cupy_sparse.py).
+extern "C" __global__ void UMAP_AttrForce_sampling_counted_cu(
+	float *attr_force, const float *embedding, const int *edgesrc, const int *edgetgt,
+	int n_vertices, float a, float b, float alpha,
+	int epoch_itr, float *epochs_per_sample, float *epoch_of_next_sample,
+	int *counts, float *weights, float unit, int write_weights)
+{
+	int tid = blockDim.x * blockIdx.x + threadIdx.x;
+	int xStride = blockDim.x * gridDim.x;
+	float mv0, mv1, dsqare;
+	float grad_coeff;
+	for (int i = tid; i < n_vertices; i += xStride)
+	{
+		float temp0 = 0.0, temp1 = 0.0;
+		int active = 0;
+		for (int k = edgesrc[i]; k < edgesrc[i + 1]; k++)
+		{
+			if (epoch_of_next_sample[k] <= epoch_itr)
+			{
+				epoch_of_next_sample[k] += epochs_per_sample[k];
+				active += 1;
+				int j = edgetgt[k];
+				mv0 = embedding[2 * i] - embedding[2 * j];
+				mv1 = embedding[2 * i + 1] - embedding[2 * j + 1];
+				dsqare = mv0 * mv0 + mv1 * mv1;
+				if (dsqare > 0.0)
+				{
+					const float distance_power_b = powf(dsqare, b);
+					grad_coeff = -2.0f * a * b * (distance_power_b / dsqare);
+					grad_coeff /= a * distance_power_b + 1.0f;
+				}
+				else
+				{
+					grad_coeff = 0.0;
+				}
+				temp0 += alpha * clip(grad_coeff * mv0);
+				temp1 += alpha * clip(grad_coeff * mv1);
+			}
+		}
+		attr_force[2 * i] = temp0;
+		attr_force[2 * i + 1] = temp1;
+		counts[i] = active;
+		if (write_weights)
+		{
+			weights[i] = (float)active * unit;
+		}
+	}
+}
+
+__inline__ __device__ int ibumap_warp_sum_int(int value)
+{
+	for (int offset = 16; offset > 0; offset >>= 1)
+	{
+		value += __shfl_down_sync(0xffffffffu, value, offset);
+	}
+	return value;
+}
+
+extern "C" __global__ void UMAP_AttrForce_sampling_warp_per_row_counted_cu(
+	float *attr_force, const float *embedding, const int *edgesrc, const int *edgetgt,
+	int n_vertices, float a, float b, float alpha,
+	int epoch_itr, float *epochs_per_sample, float *epoch_of_next_sample,
+	int *counts, float *weights, float unit, int write_weights)
+{
+	const int lane = threadIdx.x & 31;
+	const int warp_in_block = threadIdx.x >> 5;
+	const int warps_per_block = blockDim.x >> 5;
+	const int row_stride = gridDim.x * warps_per_block;
+	int row = blockIdx.x * warps_per_block + warp_in_block;
+
+	for (int i = row; i < n_vertices; i += row_stride)
+	{
+		float temp0 = 0.0f;
+		float temp1 = 0.0f;
+		int active = 0;
+		for (int k = edgesrc[i] + lane; k < edgesrc[i + 1]; k += 32)
+		{
+			if (epoch_of_next_sample[k] <= epoch_itr)
+			{
+				epoch_of_next_sample[k] += epochs_per_sample[k];
+				active += 1;
+				const int j = edgetgt[k];
+				const float mv0 = embedding[2 * i] - embedding[2 * j];
+				const float mv1 = embedding[2 * i + 1] - embedding[2 * j + 1];
+				const float dsqare = mv0 * mv0 + mv1 * mv1;
+				float grad_coeff;
+				if (dsqare > 0.0f)
+				{
+					const float distance_power_b = powf(dsqare, b);
+					grad_coeff = -2.0f * a * b * (distance_power_b / dsqare);
+					grad_coeff /= a * distance_power_b + 1.0f;
+				}
+				else
+				{
+					grad_coeff = 0.0f;
+				}
+				temp0 += alpha * clip(grad_coeff * mv0);
+				temp1 += alpha * clip(grad_coeff * mv1);
+			}
+		}
+		temp0 = ibumap_warp_sum(temp0);
+		temp1 = ibumap_warp_sum(temp1);
+		active = ibumap_warp_sum_int(active);
+		if (lane == 0)
+		{
+			attr_force[2 * i] = temp0;
+			attr_force[2 * i + 1] = temp1;
+			counts[i] = active;
+			if (write_weights)
+			{
+				weights[i] = (float)active * unit;
+			}
+		}
+	}
+}
+
 extern "C" __global__ void UMAP_ReplForcePostprocess_cu(
 	float *repl_force,
 	const float *neg_effects,
