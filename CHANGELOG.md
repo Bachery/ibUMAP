@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.2.0 (unreleased)
+## 0.2.0 (2026-12-03)
 
 Version 0.2.0 changes several defaults, so its embeddings differ from those
 of 0.1.0, the version behind the paper (arXiv:2610.01445v1). To rerun the
